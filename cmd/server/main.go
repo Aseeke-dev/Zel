@@ -11,17 +11,40 @@ import (
 	"time"
 
 	"zel/internal/controlplane"
+	"zel/internal/database"
 	"zel/internal/middleware"
 )
+
+const defaultDatabaseURL = "postgres://zel:zel_dev_password@localhost:5433/zel_dev?sslmode=disable"
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
-	// 1. Initialize storage layer (swapped for PostgreSQL in Week 2)
-	store := controlplane.NewMemoryStore()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	// 2. Initialize domain service and per-tenant rate limiter
+	// 1. Connect to PostgreSQL and apply pending embedded SQL migrations
+	databaseURL := os.Getenv("DATABASE_URL")
+	if databaseURL == "" {
+		databaseURL = defaultDatabaseURL
+	}
+
+	pool, err := database.ConnectPool(ctx, databaseURL)
+	if err != nil {
+		logger.Error("failed to connect to postgres", "error", err)
+		os.Exit(1)
+	}
+	defer pool.Close()
+
+	if err := database.RunMigrations(ctx, pool); err != nil {
+		logger.Error("failed to run database migrations", "error", err)
+		os.Exit(1)
+	}
+	logger.Info("postgres connected and migrations verified")
+
+	// 2. Initialize PostgreSQL repository, domain service, and per-tenant rate limiter
+	store := controlplane.NewPostgresStore(pool)
 	svc := controlplane.NewService(store)
 	rateLimiter := middleware.NewTenantRateLimiter()
 
@@ -51,10 +74,6 @@ func main() {
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,
 	}
-
-	// Run server with graceful shutdown on SIGINT / SIGTERM
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	go func() {
 		logger.Info("starting zel control plane server", "addr", srv.Addr)

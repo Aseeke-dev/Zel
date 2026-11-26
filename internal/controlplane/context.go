@@ -6,20 +6,20 @@ import (
 
 type contextKey string
 
-const tenantContextKey contextKey = "zel_tenant_contex"
+const tenantContextKey contextKey = "zel_tenant_context"
 
-type TenantContex struct {
+type TenantContext struct {
 	DeveloperID string
 	WorkspaceID string
 	Role        MemberRole
 	Quotas      TenantQuotas
 }
 
-func WithTenant(ctx context.Context, tc TenantContex) context.Context {
+func WithTenant(ctx context.Context, tc TenantContext) context.Context {
 	return context.WithValue(ctx, tenantContextKey, tc)
 }
 
-func TenantFromContext(ctx context.Context) (TenantContex, bool) {
-	tc, ok := ctx.Value(tenantContextKey).(TenantContex)
+func TenantFromContext(ctx context.Context) (TenantContext, bool) {
+	tc, ok := ctx.Value(tenantContextKey).(TenantContext)
 	return tc, ok
 }
