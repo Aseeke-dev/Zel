@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: zel-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: zel
+      POSTGRES_PASSWORD: zel_dev_password
+      POSTGRES_DB: zel_dev
+    ports:
+      - "5434:5432"
+    volumes:
+      - zel_pgdata:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zel -d zel_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  zel_pgdata:
