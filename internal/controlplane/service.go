@@ -277,7 +277,7 @@ func (s *Service) CreateApplication(ctx context.Context, in CreateApplicationInp
 		Name:        name,
 		Description: strings.TrimSpace(in.Description),
 		Environment: env,
-		Status:      AppStatusDraft,
+		Status:      AppStatusCreated,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
@@ -664,7 +664,7 @@ func isValidEnvironment(env string) bool {
 
 func isValidAppStatus(status AppStatus) bool {
 	switch status {
-	case AppStatusDraft, AppStatusActive, AppStatusSuspended, AppStatusArchived:
+	case AppStatusCreated, AppStatusConfigured, AppStatusReadyForDeployment, AppStatusDeployed, AppStatusFailed, AppStatusSuspended, AppStatusDeleted:
 		return true
 	default:
 		return false

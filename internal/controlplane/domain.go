@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"time"
+
+	"zel/pkg/manifest"
 )
 
 // NewID generates a Stripe-style prefixed opaque identifier (e.g., "app_9f82c1...").
@@ -16,14 +18,17 @@ func NewID(prefix string) (string, error) {
 	return prefix + "_" + hex.EncodeToString(b), nil
 }
 
-// AppStatus represents the lifecycle state of an application (distinct from deployment state).
+// AppStatus represents the explicit lifecycle state of an application.
 type AppStatus string
 
 const (
-	AppStatusDraft     AppStatus = "draft"
-	AppStatusActive    AppStatus = "active"
-	AppStatusSuspended AppStatus = "suspended"
-	AppStatusArchived  AppStatus = "archived"
+	AppStatusCreated            AppStatus = "created"
+	AppStatusConfigured         AppStatus = "configured"
+	AppStatusReadyForDeployment AppStatus = "ready_for_deployment"
+	AppStatusDeployed           AppStatus = "deployed"
+	AppStatusFailed             AppStatus = "failed"
+	AppStatusSuspended          AppStatus = "suspended"
+	AppStatusDeleted            AppStatus = "deleted"
 )
 
 // MemberRole defines RBAC permissions at the tenant Workspace level.
@@ -48,6 +53,7 @@ const (
 type ComponentType string
 
 const (
+	ComponentCompute  ComponentType = "compute"
 	ComponentBackend  ComponentType = "backend"
 	ComponentDatabase ComponentType = "database"
 	ComponentStorage  ComponentType = "storage"
@@ -147,17 +153,20 @@ type ApplicationMember struct {
 
 // ApplicationVersion stores an immutable configuration and manifest snapshot.
 type ApplicationVersion struct {
-	ID              string    `json:"id"`
-	ApplicationID   string    `json:"application_id"`
-	VersionNumber   int       `json:"version_number"`
-	SemanticVersion string    `json:"semantic_version"`
-	SchemaVersion   string    `json:"schema_version"`
-	ManifestYAML    string    `json:"manifest_yaml,omitempty"`
-	CreatedBy       string    `json:"created_by"`
-	CreatedAt       time.Time `json:"created_at"`
+	ID              string                    `json:"id"`
+	ApplicationID   string                    `json:"application_id"`
+	VersionNumber   int                       `json:"version_number"`
+	SemanticVersion string                    `json:"semantic_version"`
+	SchemaVersion   string                    `json:"schema_version"`
+	ManifestYAML    string                    `json:"manifest_yaml,omitempty"`
+	Discovery       manifest.DiscoverySpec    `json:"discovery"`
+	Interfaces      []manifest.InterfaceSpec  `json:"interfaces"`
+	Capabilities    []manifest.CapabilitySpec `json:"capabilities"`
+	CreatedBy       string                    `json:"created_by"`
+	CreatedAt       time.Time                 `json:"created_at"`
 }
 
-// ApplicationComponent represents an independently managed resource (backend, database, storage)
+// ApplicationComponent represents an independently managed resource (compute, database, storage, worker)
 // bound to a specific immutable application version.
 type ApplicationComponent struct {
 	ID              string         `json:"id"`
@@ -190,5 +199,5 @@ type Deployment struct {
 type ApplicationFilter struct {
 	OwnerID     string    // When set, returns only apps where OwnerID has role 'owner'
 	Environment string    // Optional filter: development, staging, production
-	Status      AppStatus // Optional filter: draft, active, suspended, archived
+	Status      AppStatus // Optional filter: created, configured, ready_for_deployment, deployed, failed, suspended, deleted
 }

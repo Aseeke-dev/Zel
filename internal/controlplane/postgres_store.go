@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
+
+	"zel/pkg/manifest"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -261,6 +264,9 @@ func (s *PostgresStore) ListApplications(ctx context.Context, workspaceID, devel
 		query += fmt.Sprintf(` AND a.status = $%d`, argIdx)
 		args = append(args, filter.Status)
 		argIdx++
+	} else {
+		// Hide soft-deleted applications unless explicitly queried via ?status=deleted.
+		query += ` AND a.status != 'deleted'`
 	}
 
 	query += ` ORDER BY a.created_at ASC`
@@ -290,7 +296,10 @@ func (s *PostgresStore) ListApplications(ctx context.Context, workspaceID, devel
 
 func (s *PostgresStore) CountApplications(ctx context.Context, workspaceID string) (int, error) {
 	var count int
-	err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM applications WHERE workspace_id = $1`, workspaceID).Scan(&count)
+	err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM applications
+		WHERE workspace_id = $1 AND status != 'deleted'
+	`, workspaceID).Scan(&count)
 	if err != nil {
 		return 0, mapDBError(err)
 	}
@@ -298,8 +307,6 @@ func (s *PostgresStore) CountApplications(ctx context.Context, workspaceID strin
 }
 
 // verifyAppAccess confirms the application exists in workspaceID and developerID holds an allowed role.
-// Returns ErrNotFound if the app does not exist, belongs to another workspace, or caller is not a member.
-// Returns ErrForbidden if caller is a member but lacks one of the required roles.
 func verifyAppAccess(ctx context.Context, q interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }, workspaceID, developerID, appID string, allowedRoles ...AppMemberRole) error {
@@ -325,6 +332,32 @@ func verifyAppAccess(ctx context.Context, q interface {
 	return ErrForbidden
 }
 
+// lockAppForMutation locks the parent application row and verifies owner/maintainer access.
+func lockAppForMutation(ctx context.Context, tx pgx.Tx, workspaceID, developerID, appID string, allowedRoles ...AppMemberRole) (Application, error) {
+	var app Application
+	var role AppMemberRole
+	err := tx.QueryRow(ctx, `
+		SELECT a.id, a.workspace_id, a.created_by, a.name, a.description, a.environment, a.status, a.created_at, a.updated_at, am.role
+		FROM applications a
+		JOIN application_members am ON am.application_id = a.id
+		WHERE a.workspace_id = $1 AND am.developer_id = $2 AND a.id = $3
+		FOR UPDATE OF a
+	`, workspaceID, developerID, appID).Scan(
+		&app.ID, &app.WorkspaceID, &app.CreatedBy, &app.Name,
+		&app.Description, &app.Environment, &app.Status, &app.CreatedAt, &app.UpdatedAt, &role,
+	)
+	if err != nil {
+		return Application{}, mapDBError(err)
+	}
+
+	for _, allowed := range allowedRoles {
+		if role == allowed {
+			return app, nil
+		}
+	}
+	return Application{}, ErrForbidden
+}
+
 func (s *PostgresStore) UpdateApplication(ctx context.Context, workspaceID, developerID string, app Application) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -332,8 +365,15 @@ func (s *PostgresStore) UpdateApplication(ctx context.Context, workspaceID, deve
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := verifyAppAccess(ctx, tx, workspaceID, developerID, app.ID, AppRoleOwner, AppRoleMaintainer); err != nil {
+	current, err := lockAppForMutation(ctx, tx, workspaceID, developerID, app.ID, AppRoleOwner, AppRoleMaintainer)
+	if err != nil {
 		return err
+	}
+
+	if current.Status != app.Status {
+		if err := ValidateTransition(current.Status, app.Status); err != nil {
+			return err
+		}
 	}
 
 	_, err = tx.Exec(ctx, `
@@ -367,6 +407,42 @@ func (s *PostgresStore) DeleteApplication(ctx context.Context, workspaceID, deve
 	return tx.Commit(ctx)
 }
 
+// TransitionApplicationLifecycle atomically validates and applies an application state transition.
+func (s *PostgresStore) TransitionApplicationLifecycle(ctx context.Context, workspaceID, developerID, appID string, targetStatus AppStatus) (Application, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Application{}, fmt.Errorf("begin transition lifecycle tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	app, err := lockAppForMutation(ctx, tx, workspaceID, developerID, appID, AppRoleOwner, AppRoleMaintainer)
+	if err != nil {
+		return Application{}, err
+	}
+
+	if err := ValidateTransition(app.Status, targetStatus); err != nil {
+		return Application{}, err
+	}
+
+	now := time.Now().UTC()
+	app.Status = targetStatus
+	app.UpdatedAt = now
+
+	_, err = tx.Exec(ctx, `
+		UPDATE applications
+		SET status = $1, updated_at = $2
+		WHERE id = $3 AND workspace_id = $4
+	`, app.Status, app.UpdatedAt, app.ID, workspaceID)
+	if err != nil {
+		return Application{}, mapDBError(err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return Application{}, fmt.Errorf("commit transition lifecycle tx: %w", err)
+	}
+	return app, nil
+}
+
 // AddApplicationMember grants another workspace member access to a specific application.
 func (s *PostgresStore) AddApplicationMember(ctx context.Context, workspaceID, actorDeveloperID string, member ApplicationMember) error {
 	tx, err := s.pool.Begin(ctx)
@@ -379,7 +455,6 @@ func (s *PostgresStore) AddApplicationMember(ctx context.Context, workspaceID, a
 		return err
 	}
 
-	// Enforce tenant isolation: target developer must belong to the same workspace.
 	var inWorkspace bool
 	err = tx.QueryRow(ctx, `
 		SELECT EXISTS(
@@ -457,7 +532,6 @@ func (s *PostgresStore) RemoveApplicationMember(ctx context.Context, workspaceID
 		return err
 	}
 
-	// Prevent removing the last owner so an application never becomes orphaned.
 	var targetRole AppMemberRole
 	err = tx.QueryRow(ctx, `
 		SELECT role FROM application_members
@@ -492,8 +566,155 @@ func (s *PostgresStore) RemoveApplicationMember(ctx context.Context, workspaceID
 	return tx.Commit(ctx)
 }
 
-// CreateApplicationVersion atomically assigns the next sequential version_number
-// using row-level locking on the parent application to prevent concurrent race conditions.
+func marshalVersionMetadata(v ApplicationVersion) (discBytes, ifaceBytes, capBytes []byte, err error) {
+	discBytes, err = json.Marshal(v.Discovery)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("marshal discovery: %w", err)
+	}
+	ifaces := v.Interfaces
+	if ifaces == nil {
+		ifaces = []manifest.InterfaceSpec{}
+	}
+	ifaceBytes, err = json.Marshal(ifaces)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("marshal interfaces: %w", err)
+	}
+	caps := v.Capabilities
+	if caps == nil {
+		caps = []manifest.CapabilitySpec{}
+	}
+	capBytes, err = json.Marshal(caps)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("marshal capabilities: %w", err)
+	}
+	return discBytes, ifaceBytes, capBytes, nil
+}
+
+func unmarshalVersionMetadata(discRaw, ifaceRaw, capRaw []byte, v *ApplicationVersion) error {
+	if len(discRaw) > 0 {
+		if err := json.Unmarshal(discRaw, &v.Discovery); err != nil {
+			return fmt.Errorf("unmarshal discovery: %w", err)
+		}
+	}
+	v.Interfaces = []manifest.InterfaceSpec{}
+	if len(ifaceRaw) > 0 {
+		if err := json.Unmarshal(ifaceRaw, &v.Interfaces); err != nil {
+			return fmt.Errorf("unmarshal interfaces: %w", err)
+		}
+	}
+	v.Capabilities = []manifest.CapabilitySpec{}
+	if len(capRaw) > 0 {
+		if err := json.Unmarshal(capRaw, &v.Capabilities); err != nil {
+			return fmt.Errorf("unmarshal capabilities: %w", err)
+		}
+	}
+	return nil
+}
+
+// RegisterDescriptor atomically creates a new immutable ApplicationVersion, registers all declared
+// ApplicationComponents under that version, and transitions the Application to 'configured'.
+func (s *PostgresStore) RegisterDescriptor(
+	ctx context.Context,
+	workspaceID, developerID string,
+	version ApplicationVersion,
+	components []ApplicationComponent,
+) (ApplicationVersion, Application, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ApplicationVersion{}, Application{}, fmt.Errorf("begin register descriptor tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// 1. Lock parent application row and verify owner/maintainer membership.
+	app, err := lockAppForMutation(ctx, tx, workspaceID, developerID, version.ApplicationID, AppRoleOwner, AppRoleMaintainer)
+	if err != nil {
+		return ApplicationVersion{}, Application{}, err
+	}
+
+	// 2. Enforce lifecycle state machine transition to 'configured'.
+	if err := ValidateTransition(app.Status, AppStatusConfigured); err != nil {
+		return ApplicationVersion{}, Application{}, err
+	}
+
+	// 3. Assign the next sequential version_number without overwriting prior versions.
+	var nextVersion int
+	err = tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(version_number), 0) + 1
+		FROM application_versions
+		WHERE application_id = $1
+	`, version.ApplicationID).Scan(&nextVersion)
+	if err != nil {
+		return ApplicationVersion{}, Application{}, mapDBError(err)
+	}
+	version.VersionNumber = nextVersion
+
+	discBytes, ifaceBytes, capBytes, err := marshalVersionMetadata(version)
+	if err != nil {
+		return ApplicationVersion{}, Application{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+
+	// 4. Insert immutable application version snapshot.
+	_, err = tx.Exec(ctx, `
+		INSERT INTO application_versions (
+			id, application_id, version_number, semantic_version, schema_version,
+			manifest_yaml, discovery, interfaces, capabilities, created_by, created_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	`,
+		version.ID, version.ApplicationID, version.VersionNumber, version.SemanticVersion, version.SchemaVersion,
+		version.ManifestYAML, discBytes, ifaceBytes, capBytes, version.CreatedBy, version.CreatedAt,
+	)
+	if err != nil {
+		return ApplicationVersion{}, Application{}, mapDBError(err)
+	}
+
+	// 5. Register all components declared in agent.yaml under this immutable version.
+	for _, comp := range components {
+		cfgBytes, err := marshalJSONB(comp.Config)
+		if err != nil {
+			return ApplicationVersion{}, Application{}, fmt.Errorf("%w: invalid component config", ErrInvalidInput)
+		}
+		bindingBytes, err := marshalJSONB(comp.ProviderBinding)
+		if err != nil {
+			return ApplicationVersion{}, Application{}, fmt.Errorf("%w: invalid provider binding", ErrInvalidInput)
+		}
+
+		_, err = tx.Exec(ctx, `
+			INSERT INTO application_components (
+				id, application_id, version_id, name, component_type,
+				runtime, framework, config, provider_binding, status, created_at
+			)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		`,
+			comp.ID, comp.ApplicationID, version.ID, comp.Name, comp.ComponentType,
+			comp.Runtime, comp.Framework, cfgBytes, bindingBytes, comp.Status, comp.CreatedAt,
+		)
+		if err != nil {
+			return ApplicationVersion{}, Application{}, mapDBError(err)
+		}
+	}
+
+	// 6. Advance parent application lifecycle status to 'configured'.
+	app.Status = AppStatusConfigured
+	app.UpdatedAt = version.CreatedAt
+
+	_, err = tx.Exec(ctx, `
+		UPDATE applications
+		SET status = $1, updated_at = $2
+		WHERE id = $3 AND workspace_id = $4
+	`, app.Status, app.UpdatedAt, app.ID, workspaceID)
+	if err != nil {
+		return ApplicationVersion{}, Application{}, mapDBError(err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return ApplicationVersion{}, Application{}, fmt.Errorf("commit register descriptor tx: %w", err)
+	}
+
+	return version, app, nil
+}
+
+// CreateApplicationVersion atomically assigns the next sequential version_number.
 func (s *PostgresStore) CreateApplicationVersion(ctx context.Context, workspaceID, developerID string, version ApplicationVersion) (ApplicationVersion, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -501,18 +722,8 @@ func (s *PostgresStore) CreateApplicationVersion(ctx context.Context, workspaceI
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Lock parent application row to serialize concurrent version increments safely.
-	var lockedID string
-	err = tx.QueryRow(ctx, `
-		SELECT a.id
-		FROM applications a
-		JOIN application_members am ON am.application_id = a.id
-		WHERE a.id = $1 AND a.workspace_id = $2 AND am.developer_id = $3
-		  AND am.role IN ('owner', 'maintainer')
-		FOR UPDATE OF a
-	`, version.ApplicationID, workspaceID, developerID).Scan(&lockedID)
-	if err != nil {
-		return ApplicationVersion{}, mapDBError(err)
+	if _, err := lockAppForMutation(ctx, tx, workspaceID, developerID, version.ApplicationID, AppRoleOwner, AppRoleMaintainer); err != nil {
+		return ApplicationVersion{}, err
 	}
 
 	var nextVersion int
@@ -526,11 +737,21 @@ func (s *PostgresStore) CreateApplicationVersion(ctx context.Context, workspaceI
 	}
 
 	version.VersionNumber = nextVersion
+	discBytes, ifaceBytes, capBytes, err := marshalVersionMetadata(version)
+	if err != nil {
+		return ApplicationVersion{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO application_versions (id, application_id, version_number, semantic_version, schema_version, manifest_yaml, created_by, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-	`, version.ID, version.ApplicationID, version.VersionNumber, version.SemanticVersion, version.SchemaVersion, version.ManifestYAML, version.CreatedBy, version.CreatedAt)
+		INSERT INTO application_versions (
+			id, application_id, version_number, semantic_version, schema_version,
+			manifest_yaml, discovery, interfaces, capabilities, created_by, created_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	`,
+		version.ID, version.ApplicationID, version.VersionNumber, version.SemanticVersion, version.SchemaVersion,
+		version.ManifestYAML, discBytes, ifaceBytes, capBytes, version.CreatedBy, version.CreatedAt,
+	)
 	if err != nil {
 		return ApplicationVersion{}, mapDBError(err)
 	}
@@ -543,18 +764,49 @@ func (s *PostgresStore) CreateApplicationVersion(ctx context.Context, workspaceI
 
 func (s *PostgresStore) GetApplicationVersion(ctx context.Context, workspaceID, developerID, appID, versionID string) (ApplicationVersion, error) {
 	var v ApplicationVersion
+	var discRaw, ifaceRaw, capRaw []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT v.id, v.application_id, v.version_number, v.semantic_version, v.schema_version, v.manifest_yaml, v.created_by, v.created_at
+		SELECT v.id, v.application_id, v.version_number, v.semantic_version, v.schema_version,
+		       v.manifest_yaml, v.discovery, v.interfaces, v.capabilities, v.created_by, v.created_at
 		FROM application_versions v
 		JOIN applications a ON a.id = v.application_id
 		JOIN application_members am ON am.application_id = a.id
 		WHERE a.workspace_id = $1 AND am.developer_id = $2 AND v.application_id = $3 AND v.id = $4
 	`, workspaceID, developerID, appID, versionID).Scan(
-		&v.ID, &v.ApplicationID, &v.VersionNumber, &v.SemanticVersion,
-		&v.SchemaVersion, &v.ManifestYAML, &v.CreatedBy, &v.CreatedAt,
+		&v.ID, &v.ApplicationID, &v.VersionNumber, &v.SemanticVersion, &v.SchemaVersion,
+		&v.ManifestYAML, &discRaw, &ifaceRaw, &capRaw, &v.CreatedBy, &v.CreatedAt,
 	)
 	if err != nil {
 		return ApplicationVersion{}, mapDBError(err)
+	}
+	if err := unmarshalVersionMetadata(discRaw, ifaceRaw, capRaw, &v); err != nil {
+		return ApplicationVersion{}, err
+	}
+	return v, nil
+}
+
+// GetLatestApplicationVersion retrieves the highest-numbered immutable version for an application.
+func (s *PostgresStore) GetLatestApplicationVersion(ctx context.Context, workspaceID, developerID, appID string) (ApplicationVersion, error) {
+	var v ApplicationVersion
+	var discRaw, ifaceRaw, capRaw []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT v.id, v.application_id, v.version_number, v.semantic_version, v.schema_version,
+		       v.manifest_yaml, v.discovery, v.interfaces, v.capabilities, v.created_by, v.created_at
+		FROM application_versions v
+		JOIN applications a ON a.id = v.application_id
+		JOIN application_members am ON am.application_id = a.id
+		WHERE a.workspace_id = $1 AND am.developer_id = $2 AND v.application_id = $3
+		ORDER BY v.version_number DESC
+		LIMIT 1
+	`, workspaceID, developerID, appID).Scan(
+		&v.ID, &v.ApplicationID, &v.VersionNumber, &v.SemanticVersion, &v.SchemaVersion,
+		&v.ManifestYAML, &discRaw, &ifaceRaw, &capRaw, &v.CreatedBy, &v.CreatedAt,
+	)
+	if err != nil {
+		return ApplicationVersion{}, mapDBError(err)
+	}
+	if err := unmarshalVersionMetadata(discRaw, ifaceRaw, capRaw, &v); err != nil {
+		return ApplicationVersion{}, err
 	}
 	return v, nil
 }
@@ -565,7 +817,8 @@ func (s *PostgresStore) ListApplicationVersions(ctx context.Context, workspaceID
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, application_id, version_number, semantic_version, schema_version, manifest_yaml, created_by, created_at
+		SELECT id, application_id, version_number, semantic_version, schema_version,
+		       manifest_yaml, discovery, interfaces, capabilities, created_by, created_at
 		FROM application_versions
 		WHERE application_id = $1
 		ORDER BY version_number DESC
@@ -578,11 +831,15 @@ func (s *PostgresStore) ListApplicationVersions(ctx context.Context, workspaceID
 	versions := make([]ApplicationVersion, 0)
 	for rows.Next() {
 		var v ApplicationVersion
+		var discRaw, ifaceRaw, capRaw []byte
 		if err := rows.Scan(
-			&v.ID, &v.ApplicationID, &v.VersionNumber, &v.SemanticVersion,
-			&v.SchemaVersion, &v.ManifestYAML, &v.CreatedBy, &v.CreatedAt,
+			&v.ID, &v.ApplicationID, &v.VersionNumber, &v.SemanticVersion, &v.SchemaVersion,
+			&v.ManifestYAML, &discRaw, &ifaceRaw, &capRaw, &v.CreatedBy, &v.CreatedAt,
 		); err != nil {
 			return nil, mapDBError(err)
+		}
+		if err := unmarshalVersionMetadata(discRaw, ifaceRaw, capRaw, &v); err != nil {
+			return nil, err
 		}
 		versions = append(versions, v)
 	}
@@ -610,8 +867,6 @@ func unmarshalJSONB(raw []byte) (map[string]any, error) {
 	return out, nil
 }
 
-// RegisterComponent attaches an independently managed component (backend, database, storage, worker)
-// to a specific immutable application version.
 func (s *PostgresStore) RegisterComponent(ctx context.Context, workspaceID, developerID string, comp ApplicationComponent) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -623,7 +878,6 @@ func (s *PostgresStore) RegisterComponent(ctx context.Context, workspaceID, deve
 		return err
 	}
 
-	// Ensure versionID actually belongs to comp.ApplicationID.
 	var versionMatches bool
 	err = tx.QueryRow(ctx, `
 		SELECT EXISTS(
@@ -695,7 +949,6 @@ func (s *PostgresStore) ListComponents(ctx context.Context, workspaceID, develop
 	return components, mapDBError(rows.Err())
 }
 
-// CreateDeployment records a deployment attempt linked to an immutable application version.
 func (s *PostgresStore) CreateDeployment(ctx context.Context, workspaceID, developerID string, dep Deployment) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

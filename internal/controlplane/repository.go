@@ -24,6 +24,7 @@ type Repository interface {
 	CountApplications(ctx context.Context, workspaceID string) (int, error)
 	UpdateApplication(ctx context.Context, workspaceID, developerID string, app Application) error
 	DeleteApplication(ctx context.Context, workspaceID, developerID, appID string) error
+	TransitionApplicationLifecycle(ctx context.Context, workspaceID, developerID, appID string, targetStatus AppStatus) (Application, error)
 
 	// Application Ownership & Membership Management
 	AddApplicationMember(ctx context.Context, workspaceID, actorDeveloperID string, member ApplicationMember) error
@@ -31,9 +32,11 @@ type Repository interface {
 	ListApplicationMembers(ctx context.Context, workspaceID, developerID, appID string) ([]ApplicationMember, error)
 	RemoveApplicationMember(ctx context.Context, workspaceID, actorDeveloperID, appID, targetDeveloperID string) error
 
-	// Immutable Application Version History
+	// Atomic Descriptor Registration & Immutable Application Version History
+	RegisterDescriptor(ctx context.Context, workspaceID, developerID string, version ApplicationVersion, components []ApplicationComponent) (ApplicationVersion, Application, error)
 	CreateApplicationVersion(ctx context.Context, workspaceID, developerID string, version ApplicationVersion) (ApplicationVersion, error)
 	GetApplicationVersion(ctx context.Context, workspaceID, developerID, appID, versionID string) (ApplicationVersion, error)
+	GetLatestApplicationVersion(ctx context.Context, workspaceID, developerID, appID string) (ApplicationVersion, error)
 	ListApplicationVersions(ctx context.Context, workspaceID, developerID, appID string) ([]ApplicationVersion, error)
 
 	// Application Component Registration

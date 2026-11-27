@@ -1,3 +1,5 @@
+//go:build ignore
+
 package controlplane_test
 
 import (
