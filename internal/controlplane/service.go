@@ -655,47 +655,41 @@ func (s *Service) ListComponents(ctx context.Context, workspaceID, developerID, 
 	return s.repo.ListComponents(ctx, workspaceID, developerID, appID, versionID)
 }
 
+func (s *Service) ListLatestComponents(ctx context.Context, workspaceID, developerID, appID string) ([]ApplicationComponent, error) {
+	return s.repo.ListLatestApplicationComponents(ctx, workspaceID, developerID, appID)
+}
+
 // --- Deployments ---
 
 type CreateDeploymentInput struct {
-	VersionID   string `json:"version_id"`
-	Environment string `json:"environment"`
+	VersionID      string `json:"version_id"`
+	Environment    string `json:"environment"`
+	IdempotencyKey string `json:"-"`
 }
 
-func (s *Service) CreateDeployment(ctx context.Context, workspaceID, developerID, appID string, in CreateDeploymentInput) (Deployment, error) {
+func (s *Service) CreateDeployment(ctx context.Context, workspaceID, developerID, appID string, in CreateDeploymentInput) (Deployment, bool, error) {
 	verID := strings.TrimSpace(in.VersionID)
-	if verID == "" {
-		return Deployment{}, fmt.Errorf("%w: version_id is required", ErrInvalidInput)
-	}
-
-	app, err := s.repo.GetApplication(ctx, workspaceID, developerID, appID)
-	if err != nil {
-		return Deployment{}, err
-	}
-
 	env := strings.ToLower(strings.TrimSpace(in.Environment))
-	if env == "" {
-		env = app.Environment
+	if env != "" && env != "development" && env != "staging" && env != "production" {
+		return Deployment{}, false, fmt.Errorf("%w: environment must be development, staging, or production", ErrInvalidInput)
 	}
 
 	depID, err := NewID("dep")
 	if err != nil {
-		return Deployment{}, err
+		return Deployment{}, false, err
 	}
 
 	dep := Deployment{
-		ID:            depID,
-		ApplicationID: appID,
-		VersionID:     verID,
-		Environment:   env,
-		Status:        DeploymentQueued,
-		TriggeredBy:   developerID,
-		StartedAt:     time.Now().UTC(),
+		ID:             depID,
+		ApplicationID:  appID,
+		VersionID:      verID,
+		Environment:    env,
+		IdempotencyKey: strings.TrimSpace(in.IdempotencyKey),
+		Status:         DeploymentQueued,
+		TriggeredBy:    developerID,
+		StartedAt:      time.Now().UTC(),
 	}
-	if err := s.repo.CreateDeployment(ctx, workspaceID, developerID, dep); err != nil {
-		return Deployment{}, err
-	}
-	return dep, nil
+	return s.repo.CreateDeploymentWithJob(ctx, workspaceID, developerID, dep)
 }
 
 func (s *Service) GetDeployment(ctx context.Context, workspaceID, developerID, deploymentID string) (Deployment, error) {
@@ -704,4 +698,8 @@ func (s *Service) GetDeployment(ctx context.Context, workspaceID, developerID, d
 
 func (s *Service) ListDeployments(ctx context.Context, workspaceID, developerID, appID string) ([]Deployment, error) {
 	return s.repo.ListDeployments(ctx, workspaceID, developerID, appID)
+}
+
+func (s *Service) ListDeploymentLogs(ctx context.Context, workspaceID, developerID, deploymentID string) ([]DeploymentLog, error) {
+	return s.repo.ListDeploymentLogs(ctx, workspaceID, developerID, deploymentID)
 }

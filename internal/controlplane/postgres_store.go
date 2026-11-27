@@ -25,7 +25,6 @@ func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore {
 	return &PostgresStore{pool: pool}
 }
 
-// mapDBError translates PostgreSQL driver and constraint errors into domain sentinel errors.
 func mapDBError(err error) error {
 	if err == nil {
 		return nil
@@ -47,7 +46,6 @@ func mapDBError(err error) error {
 	return err
 }
 
-// OnboardDeveloper atomically creates a developer, personal workspace, owner membership, and API key.
 func (s *PostgresStore) OnboardDeveloper(ctx context.Context, dev Developer, ws Workspace, member WorkspaceMember, key APIKey) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -96,7 +94,6 @@ func (s *PostgresStore) OnboardDeveloper(ctx context.Context, dev Developer, ws 
 	return nil
 }
 
-// DeleteWorkspaceCascade deletes a workspace; PostgreSQL ON DELETE CASCADE removes all child records.
 func (s *PostgresStore) DeleteWorkspaceCascade(ctx context.Context, workspaceID string) error {
 	tag, err := s.pool.Exec(ctx, `DELETE FROM workspaces WHERE id = $1`, workspaceID)
 	if err != nil {
@@ -182,7 +179,6 @@ func (s *PostgresStore) GetWorkspaceMembership(ctx context.Context, workspaceID,
 	return m, nil
 }
 
-// CreateApplicationWithOwner atomically inserts an application and its initial owner membership.
 func (s *PostgresStore) CreateApplicationWithOwner(ctx context.Context, app Application, owner ApplicationMember) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -212,7 +208,6 @@ func (s *PostgresStore) CreateApplicationWithOwner(ctx context.Context, app Appl
 	return nil
 }
 
-// GetApplication fetches an application only if it belongs to workspaceID AND developerID is a member.
 func (s *PostgresStore) GetApplication(ctx context.Context, workspaceID, developerID, appID string) (Application, error) {
 	var app Application
 	err := s.pool.QueryRow(ctx, `
@@ -230,7 +225,6 @@ func (s *PostgresStore) GetApplication(ctx context.Context, workspaceID, develop
 	return app, nil
 }
 
-// ListApplications returns tenant applications where developerID is a member, supporting optional filters.
 func (s *PostgresStore) ListApplications(ctx context.Context, workspaceID, developerID string, filter ApplicationFilter) ([]Application, error) {
 	query := `
 		SELECT a.id, a.workspace_id, a.created_by, a.name, a.description, a.environment, a.status, a.created_at, a.updated_at
@@ -265,7 +259,6 @@ func (s *PostgresStore) ListApplications(ctx context.Context, workspaceID, devel
 		args = append(args, filter.Status)
 		argIdx++
 	} else {
-		// Hide soft-deleted applications unless explicitly queried via ?status=deleted.
 		query += ` AND a.status != 'deleted'`
 	}
 
@@ -306,7 +299,6 @@ func (s *PostgresStore) CountApplications(ctx context.Context, workspaceID strin
 	return count, nil
 }
 
-// verifyAppAccess confirms the application exists in workspaceID and developerID holds an allowed role.
 func verifyAppAccess(ctx context.Context, q interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }, workspaceID, developerID, appID string, allowedRoles ...AppMemberRole) error {
@@ -332,7 +324,6 @@ func verifyAppAccess(ctx context.Context, q interface {
 	return ErrForbidden
 }
 
-// lockAppForMutation locks the parent application row and verifies owner/maintainer access.
 func lockAppForMutation(ctx context.Context, tx pgx.Tx, workspaceID, developerID, appID string, allowedRoles ...AppMemberRole) (Application, error) {
 	var app Application
 	var role AppMemberRole
@@ -407,7 +398,6 @@ func (s *PostgresStore) DeleteApplication(ctx context.Context, workspaceID, deve
 	return tx.Commit(ctx)
 }
 
-// TransitionApplicationLifecycle atomically validates and applies an application state transition.
 func (s *PostgresStore) TransitionApplicationLifecycle(ctx context.Context, workspaceID, developerID, appID string, targetStatus AppStatus) (Application, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -443,7 +433,6 @@ func (s *PostgresStore) TransitionApplicationLifecycle(ctx context.Context, work
 	return app, nil
 }
 
-// AddApplicationMember grants another workspace member access to a specific application.
 func (s *PostgresStore) AddApplicationMember(ctx context.Context, workspaceID, actorDeveloperID string, member ApplicationMember) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -611,8 +600,6 @@ func unmarshalVersionMetadata(discRaw, ifaceRaw, capRaw []byte, v *ApplicationVe
 	return nil
 }
 
-// RegisterDescriptor atomically creates a new immutable ApplicationVersion, registers all declared
-// ApplicationComponents under that version, and transitions the Application to 'configured'.
 func (s *PostgresStore) RegisterDescriptor(
 	ctx context.Context,
 	workspaceID, developerID string,
@@ -625,18 +612,15 @@ func (s *PostgresStore) RegisterDescriptor(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// 1. Lock parent application row and verify owner/maintainer membership.
 	app, err := lockAppForMutation(ctx, tx, workspaceID, developerID, version.ApplicationID, AppRoleOwner, AppRoleMaintainer)
 	if err != nil {
 		return ApplicationVersion{}, Application{}, err
 	}
 
-	// 2. Enforce lifecycle state machine transition to 'configured'.
 	if err := ValidateTransition(app.Status, AppStatusConfigured); err != nil {
 		return ApplicationVersion{}, Application{}, err
 	}
 
-	// 3. Assign the next sequential version_number without overwriting prior versions.
 	var nextVersion int
 	err = tx.QueryRow(ctx, `
 		SELECT COALESCE(MAX(version_number), 0) + 1
@@ -653,7 +637,6 @@ func (s *PostgresStore) RegisterDescriptor(
 		return ApplicationVersion{}, Application{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 
-	// 4. Insert immutable application version snapshot.
 	_, err = tx.Exec(ctx, `
 		INSERT INTO application_versions (
 			id, application_id, version_number, semantic_version, schema_version,
@@ -668,7 +651,6 @@ func (s *PostgresStore) RegisterDescriptor(
 		return ApplicationVersion{}, Application{}, mapDBError(err)
 	}
 
-	// 5. Register all components declared in agent.yaml under this immutable version.
 	for _, comp := range components {
 		cfgBytes, err := marshalJSONB(comp.Config)
 		if err != nil {
@@ -694,7 +676,6 @@ func (s *PostgresStore) RegisterDescriptor(
 		}
 	}
 
-	// 6. Advance parent application lifecycle status to 'configured'.
 	app.Status = AppStatusConfigured
 	app.UpdatedAt = version.CreatedAt
 
@@ -714,7 +695,6 @@ func (s *PostgresStore) RegisterDescriptor(
 	return version, app, nil
 }
 
-// CreateApplicationVersion atomically assigns the next sequential version_number.
 func (s *PostgresStore) CreateApplicationVersion(ctx context.Context, workspaceID, developerID string, version ApplicationVersion) (ApplicationVersion, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -785,7 +765,6 @@ func (s *PostgresStore) GetApplicationVersion(ctx context.Context, workspaceID, 
 	return v, nil
 }
 
-// GetLatestApplicationVersion retrieves the highest-numbered immutable version for an application.
 func (s *PostgresStore) GetLatestApplicationVersion(ctx context.Context, workspaceID, developerID, appID string) (ApplicationVersion, error) {
 	var v ApplicationVersion
 	var discRaw, ifaceRaw, capRaw []byte
@@ -949,53 +928,158 @@ func (s *PostgresStore) ListComponents(ctx context.Context, workspaceID, develop
 	return components, mapDBError(rows.Err())
 }
 
-func (s *PostgresStore) CreateDeployment(ctx context.Context, workspaceID, developerID string, dep Deployment) error {
+// ListLatestApplicationComponents returns components attached to the latest immutable version of appID.
+func (s *PostgresStore) ListLatestApplicationComponents(ctx context.Context, workspaceID, developerID, appID string) ([]ApplicationComponent, error) {
+	latest, err := s.GetLatestApplicationVersion(ctx, workspaceID, developerID, appID)
+	if err != nil {
+		return nil, err
+	}
+	return s.ListComponents(ctx, workspaceID, developerID, appID, latest.ID)
+}
+
+// CreateDeploymentWithJob atomically checks Idempotency-Key, advances the application to
+// ready_for_deployment, inserts the Deployment record, enqueues a DeploymentJob, and writes
+// an initial 'queued' log entry inside a single transaction.
+func (s *PostgresStore) CreateDeploymentWithJob(ctx context.Context, workspaceID, developerID string, dep Deployment) (Deployment, bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin create deployment tx: %w", err)
+		return Deployment{}, false, fmt.Errorf("begin create deployment tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := verifyAppAccess(ctx, tx, workspaceID, developerID, dep.ApplicationID, AppRoleOwner, AppRoleMaintainer); err != nil {
-		return err
+	// 1. Lock parent application and verify owner/maintainer membership.
+	app, err := lockAppForMutation(ctx, tx, workspaceID, developerID, dep.ApplicationID, AppRoleOwner, AppRoleMaintainer)
+	if err != nil {
+		return Deployment{}, false, err
 	}
 
-	var versionMatches bool
-	err = tx.QueryRow(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM application_versions
-			WHERE id = $1 AND application_id = $2
+	// 2. Idempotency check: if a deployment already exists for (application_id, idempotency_key), return it.
+	if dep.IdempotencyKey != "" {
+		var existing Deployment
+		err := tx.QueryRow(ctx, `
+			SELECT id, application_id, version_id, environment, COALESCE(idempotency_key, ''), status, error_message, triggered_by, started_at, finished_at
+			FROM deployments
+			WHERE application_id = $1 AND idempotency_key = $2
+		`, dep.ApplicationID, dep.IdempotencyKey).Scan(
+			&existing.ID, &existing.ApplicationID, &existing.VersionID, &existing.Environment,
+			&existing.IdempotencyKey, &existing.Status, &existing.ErrorMessage,
+			&existing.TriggeredBy, &existing.StartedAt, &existing.FinishedAt,
 		)
-	`, dep.VersionID, dep.ApplicationID).Scan(&versionMatches)
-	if err != nil {
-		return mapDBError(err)
-	}
-	if !versionMatches {
-		return ErrNotFound
+		if err == nil {
+			_ = tx.Commit(ctx)
+			return existing, false, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return Deployment{}, false, mapDBError(err)
+		}
 	}
 
+	// 3. Ensure application has been configured with an agent.yaml before deploying.
+	if app.Status == AppStatusCreated {
+		return Deployment{}, false, fmt.Errorf("%w: upload an agent.yaml descriptor before requesting a deployment", ErrInvalidInput)
+	}
+	if err := ValidateTransition(app.Status, AppStatusReadyForDeployment); err != nil {
+		return Deployment{}, false, err
+	}
+
+	// 4. Resolve version_id (defaulting to latest immutable version if omitted).
+	if dep.VersionID == "" {
+		err = tx.QueryRow(ctx, `
+			SELECT id FROM application_versions
+			WHERE application_id = $1
+			ORDER BY version_number DESC
+			LIMIT 1
+		`, dep.ApplicationID).Scan(&dep.VersionID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return Deployment{}, false, fmt.Errorf("%w: no application version found; upload agent.yaml first", ErrInvalidInput)
+			}
+			return Deployment{}, false, mapDBError(err)
+		}
+	} else {
+		var versionMatches bool
+		err = tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM application_versions
+				WHERE id = $1 AND application_id = $2
+			)
+		`, dep.VersionID, dep.ApplicationID).Scan(&versionMatches)
+		if err != nil {
+			return Deployment{}, false, mapDBError(err)
+		}
+		if !versionMatches {
+			return Deployment{}, false, ErrNotFound
+		}
+	}
+
+	if dep.Environment == "" {
+		dep.Environment = app.Environment
+	}
+
+	jobID, err := NewID("job")
+	if err != nil {
+		return Deployment{}, false, err
+	}
+	logID, err := NewID("log")
+	if err != nil {
+		return Deployment{}, false, err
+	}
+
+	// 5. Insert Deployment record in 'queued' state.
 	_, err = tx.Exec(ctx, `
-		INSERT INTO deployments (id, application_id, version_id, environment, status, error_message, triggered_by, started_at, finished_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, dep.ID, dep.ApplicationID, dep.VersionID, dep.Environment, dep.Status, dep.ErrorMessage, dep.TriggeredBy, dep.StartedAt, dep.FinishedAt)
+		INSERT INTO deployments (id, application_id, version_id, environment, idempotency_key, status, error_message, triggered_by, started_at, finished_at)
+		VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, $8, $9, $10)
+	`, dep.ID, dep.ApplicationID, dep.VersionID, dep.Environment, dep.IdempotencyKey, dep.Status, dep.ErrorMessage, dep.TriggeredBy, dep.StartedAt, dep.FinishedAt)
 	if err != nil {
-		return mapDBError(err)
+		return Deployment{}, false, mapDBError(err)
 	}
 
-	return tx.Commit(ctx)
+	// 6. Enqueue durable background job in deployment_jobs.
+	_, err = tx.Exec(ctx, `
+		INSERT INTO deployment_jobs (id, deployment_id, application_id, version_id, status, attempts, max_attempts, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, 'pending', 0, 3, $5, $5)
+	`, jobID, dep.ID, dep.ApplicationID, dep.VersionID, dep.StartedAt)
+	if err != nil {
+		return Deployment{}, false, mapDBError(err)
+	}
+
+	// 7. Record initial queued diagnostic log entry.
+	_, err = tx.Exec(ctx, `
+		INSERT INTO deployment_logs (id, deployment_id, application_id, level, stage, message, created_at)
+		VALUES ($1, $2, $3, 'info', 'queued', $4, $5)
+	`, logID, dep.ID, dep.ApplicationID, fmt.Sprintf("Deployment %s queued for version %s in %s", dep.ID, dep.VersionID, dep.Environment), dep.StartedAt)
+	if err != nil {
+		return Deployment{}, false, mapDBError(err)
+	}
+
+	// 8. Advance application lifecycle state to ready_for_deployment.
+	_, err = tx.Exec(ctx, `
+		UPDATE applications
+		SET status = $1, updated_at = $2
+		WHERE id = $3 AND workspace_id = $4
+	`, AppStatusReadyForDeployment, dep.StartedAt, dep.ApplicationID, workspaceID)
+	if err != nil {
+		return Deployment{}, false, mapDBError(err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return Deployment{}, false, fmt.Errorf("commit create deployment tx: %w", err)
+	}
+	return dep, true, nil
 }
 
 func (s *PostgresStore) GetDeployment(ctx context.Context, workspaceID, developerID, deploymentID string) (Deployment, error) {
 	var d Deployment
 	err := s.pool.QueryRow(ctx, `
-		SELECT d.id, d.application_id, d.version_id, d.environment, d.status, d.error_message, d.triggered_by, d.started_at, d.finished_at
+		SELECT d.id, d.application_id, d.version_id, d.environment, COALESCE(d.idempotency_key, ''),
+		       d.status, d.error_message, d.triggered_by, d.started_at, d.finished_at
 		FROM deployments d
 		JOIN applications a ON a.id = d.application_id
 		JOIN application_members am ON am.application_id = a.id
 		WHERE a.workspace_id = $1 AND am.developer_id = $2 AND d.id = $3
 	`, workspaceID, developerID, deploymentID).Scan(
-		&d.ID, &d.ApplicationID, &d.VersionID, &d.Environment, &d.Status,
-		&d.ErrorMessage, &d.TriggeredBy, &d.StartedAt, &d.FinishedAt,
+		&d.ID, &d.ApplicationID, &d.VersionID, &d.Environment, &d.IdempotencyKey,
+		&d.Status, &d.ErrorMessage, &d.TriggeredBy, &d.StartedAt, &d.FinishedAt,
 	)
 	if err != nil {
 		return Deployment{}, mapDBError(err)
@@ -1009,7 +1093,8 @@ func (s *PostgresStore) ListDeployments(ctx context.Context, workspaceID, develo
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, application_id, version_id, environment, status, error_message, triggered_by, started_at, finished_at
+		SELECT id, application_id, version_id, environment, COALESCE(idempotency_key, ''),
+		       status, error_message, triggered_by, started_at, finished_at
 		FROM deployments
 		WHERE application_id = $1
 		ORDER BY started_at DESC
@@ -1023,12 +1108,325 @@ func (s *PostgresStore) ListDeployments(ctx context.Context, workspaceID, develo
 	for rows.Next() {
 		var d Deployment
 		if err := rows.Scan(
-			&d.ID, &d.ApplicationID, &d.VersionID, &d.Environment, &d.Status,
-			&d.ErrorMessage, &d.TriggeredBy, &d.StartedAt, &d.FinishedAt,
+			&d.ID, &d.ApplicationID, &d.VersionID, &d.Environment, &d.IdempotencyKey,
+			&d.Status, &d.ErrorMessage, &d.TriggeredBy, &d.StartedAt, &d.FinishedAt,
 		); err != nil {
 			return nil, mapDBError(err)
 		}
 		deployments = append(deployments, d)
 	}
 	return deployments, mapDBError(rows.Err())
+}
+
+func (s *PostgresStore) ListDeploymentLogs(ctx context.Context, workspaceID, developerID, deploymentID string) ([]DeploymentLog, error) {
+	// Verify caller has tenant & membership access to the deployment's parent application.
+	if _, err := s.GetDeployment(ctx, workspaceID, developerID, deploymentID); err != nil {
+		return nil, err
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, deployment_id, application_id, level, stage, message, created_at
+		FROM deployment_logs
+		WHERE deployment_id = $1
+		ORDER BY created_at ASC
+	`, deploymentID)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	defer rows.Close()
+
+	logs := make([]DeploymentLog, 0)
+	for rows.Next() {
+		var l DeploymentLog
+		if err := rows.Scan(&l.ID, &l.DeploymentID, &l.ApplicationID, &l.Level, &l.Stage, &l.Message, &l.CreatedAt); err != nil {
+			return nil, mapDBError(err)
+		}
+		logs = append(logs, l)
+	}
+	return logs, mapDBError(rows.Err())
+}
+
+// --- Background Worker Queue Methods (short-lived transactions) ---
+
+// ClaimNextDeploymentJob atomically leases the oldest pending (or expired-lease) job
+// using FOR UPDATE SKIP LOCKED and immediately commits so no connection is held during work.
+func (s *PostgresStore) ClaimNextDeploymentJob(ctx context.Context, workerID string, leaseDuration time.Duration) (DeploymentJob, bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return DeploymentJob{}, false, fmt.Errorf("begin claim job tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	now := time.Now().UTC()
+	leaseUntil := now.Add(leaseDuration)
+
+	var job DeploymentJob
+	err = tx.QueryRow(ctx, `
+		SELECT id, deployment_id, application_id, version_id, status, attempts, max_attempts, created_at
+		FROM deployment_jobs
+		WHERE attempts < max_attempts
+		  AND (
+		      status = 'pending'
+		      OR (status = 'running' AND lease_expires_at < $1)
+		  )
+		ORDER BY created_at ASC
+		FOR UPDATE SKIP LOCKED
+		LIMIT 1
+	`, now).Scan(
+		&job.ID, &job.DeploymentID, &job.ApplicationID, &job.VersionID,
+		&job.Status, &job.Attempts, &job.MaxAttempts, &job.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return DeploymentJob{}, false, nil
+		}
+		return DeploymentJob{}, false, mapDBError(err)
+	}
+
+	job.Status = JobStatusRunning
+	job.Attempts++
+	job.LockedBy = workerID
+	job.LeaseExpiresAt = &leaseUntil
+	job.UpdatedAt = now
+
+	_, err = tx.Exec(ctx, `
+		UPDATE deployment_jobs
+		SET status = 'running',
+		    attempts = $1,
+		    locked_by = $2,
+		    lease_expires_at = $3,
+		    updated_at = $4
+		WHERE id = $5
+	`, job.Attempts, job.LockedBy, leaseUntil, now, job.ID)
+	if err != nil {
+		return DeploymentJob{}, false, mapDBError(err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return DeploymentJob{}, false, fmt.Errorf("commit claim job tx: %w", err)
+	}
+	return job, true, nil
+}
+
+func (s *PostgresStore) GetVersionForWorker(ctx context.Context, versionID string) (ApplicationVersion, error) {
+	var v ApplicationVersion
+	var discRaw, ifaceRaw, capRaw []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, application_id, version_number, semantic_version, schema_version,
+		       manifest_yaml, discovery, interfaces, capabilities, created_by, created_at
+		FROM application_versions
+		WHERE id = $1
+	`, versionID).Scan(
+		&v.ID, &v.ApplicationID, &v.VersionNumber, &v.SemanticVersion, &v.SchemaVersion,
+		&v.ManifestYAML, &discRaw, &ifaceRaw, &capRaw, &v.CreatedBy, &v.CreatedAt,
+	)
+	if err != nil {
+		return ApplicationVersion{}, mapDBError(err)
+	}
+	if err := unmarshalVersionMetadata(discRaw, ifaceRaw, capRaw, &v); err != nil {
+		return ApplicationVersion{}, err
+	}
+	return v, nil
+}
+
+func (s *PostgresStore) ListComponentsForWorker(ctx context.Context, versionID string) ([]ApplicationComponent, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, application_id, version_id, name, component_type, runtime, framework, config, provider_binding, status, created_at
+		FROM application_components
+		WHERE version_id = $1
+		ORDER BY created_at ASC
+	`, versionID)
+	if err != nil {
+		return nil, mapDBError(err)
+	}
+	defer rows.Close()
+
+	components := make([]ApplicationComponent, 0)
+	for rows.Next() {
+		var c ApplicationComponent
+		var cfgRaw, bindingRaw []byte
+		if err := rows.Scan(
+			&c.ID, &c.ApplicationID, &c.VersionID, &c.Name, &c.ComponentType,
+			&c.Runtime, &c.Framework, &cfgRaw, &bindingRaw, &c.Status, &c.CreatedAt,
+		); err != nil {
+			return nil, mapDBError(err)
+		}
+		if c.Config, err = unmarshalJSONB(cfgRaw); err != nil {
+			return nil, err
+		}
+		if c.ProviderBinding, err = unmarshalJSONB(bindingRaw); err != nil {
+			return nil, err
+		}
+		components = append(components, c)
+	}
+	return components, mapDBError(rows.Err())
+}
+
+func (s *PostgresStore) UpdateDeploymentProgress(ctx context.Context, deploymentID string, status DeploymentStatus, stage, level, message string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin update deployment progress tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var appID string
+	err = tx.QueryRow(ctx, `
+		UPDATE deployments
+		SET status = $1
+		WHERE id = $2
+		RETURNING application_id
+	`, status, deploymentID).Scan(&appID)
+	if err != nil {
+		return mapDBError(err)
+	}
+
+	logID, err := NewID("log")
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO deployment_logs (id, deployment_id, application_id, level, stage, message, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, logID, deploymentID, appID, level, stage, message, time.Now().UTC())
+	if err != nil {
+		return mapDBError(err)
+	}
+
+	return tx.Commit(ctx)
+}
+
+func (s *PostgresStore) UpdateComponentProviderBinding(ctx context.Context, componentID string, binding map[string]any, status string) error {
+	bindingBytes, err := marshalJSONB(binding)
+	if err != nil {
+		return err
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE application_components
+		SET provider_binding = $1, status = $2
+		WHERE id = $3
+	`, bindingBytes, status, componentID)
+	if err != nil {
+		return mapDBError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PostgresStore) CompleteDeploymentJob(ctx context.Context, jobID, deploymentID, applicationID, message string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin complete job tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	now := time.Now().UTC()
+
+	_, err = tx.Exec(ctx, `
+		UPDATE deployment_jobs
+		SET status = 'completed',
+		    locked_by = '',
+		    lease_expires_at = NULL,
+		    updated_at = $1,
+		    completed_at = $1
+		WHERE id = $2
+	`, now, jobID)
+	if err != nil {
+		return mapDBError(err)
+	}
+
+	_, err = tx.Exec(ctx, `
+		UPDATE deployments
+		SET status = 'ready',
+		    finished_at = $1
+		WHERE id = $2
+	`, now, deploymentID)
+	if err != nil {
+		return mapDBError(err)
+	}
+
+	_, err = tx.Exec(ctx, `
+		UPDATE applications
+		SET status = $1,
+		    updated_at = $2
+		WHERE id = $3
+	`, AppStatusDeployed, now, applicationID)
+	if err != nil {
+		return mapDBError(err)
+	}
+
+	logID, err := NewID("log")
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO deployment_logs (id, deployment_id, application_id, level, stage, message, created_at)
+		VALUES ($1, $2, $3, 'info', 'ready', $4, $5)
+	`, logID, deploymentID, applicationID, message, now)
+	if err != nil {
+		return mapDBError(err)
+	}
+
+	return tx.Commit(ctx)
+}
+
+func (s *PostgresStore) FailDeploymentJob(ctx context.Context, jobID, deploymentID, applicationID, errMsg string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin fail job tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	now := time.Now().UTC()
+
+	_, err = tx.Exec(ctx, `
+		UPDATE deployment_jobs
+		SET status = 'failed',
+		    last_error = $1,
+		    locked_by = '',
+		    lease_expires_at = NULL,
+		    updated_at = $2,
+		    completed_at = $2
+		WHERE id = $3
+	`, errMsg, now, jobID)
+	if err != nil {
+		return mapDBError(err)
+	}
+
+	_, err = tx.Exec(ctx, `
+		UPDATE deployments
+		SET status = 'failed',
+		    error_message = $1,
+		    finished_at = $2
+		WHERE id = $3
+	`, errMsg, now, deploymentID)
+	if err != nil {
+		return mapDBError(err)
+	}
+
+	_, err = tx.Exec(ctx, `
+		UPDATE applications
+		SET status = $1,
+		    updated_at = $2
+		WHERE id = $3
+	`, AppStatusFailed, now, applicationID)
+	if err != nil {
+		return mapDBError(err)
+	}
+
+	logID, err := NewID("log")
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO deployment_logs (id, deployment_id, application_id, level, stage, message, created_at)
+		VALUES ($1, $2, $3, 'error', 'failed', $4, $5)
+	`, logID, deploymentID, applicationID, errMsg, now)
+	if err != nil {
+		return mapDBError(err)
+	}
+
+	return tx.Commit(ctx)
 }

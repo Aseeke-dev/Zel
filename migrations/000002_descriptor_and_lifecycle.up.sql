@@ -1,12 +1,12 @@
--- 1. Migrate any legacy Week 2 status values before tightening the CHECK constraint
+-- 1. Remove the legacy constraint before migrating status values to the new lifecycle states.
+ALTER TABLE applications
+    DROP CONSTRAINT IF EXISTS applications_status_check;
+
 UPDATE applications SET status = 'created' WHERE status = 'draft';
 UPDATE applications SET status = 'deployed' WHERE status = 'active';
 UPDATE applications SET status = 'deleted' WHERE status = 'archived';
 
 -- 2. Enforce the explicit Week 3 application lifecycle states in PostgreSQL
-ALTER TABLE applications
-    DROP CONSTRAINT IF EXISTS applications_status_check;
-
 ALTER TABLE applications
     ALTER COLUMN status SET DEFAULT 'created',
     ADD CONSTRAINT applications_status_check CHECK (

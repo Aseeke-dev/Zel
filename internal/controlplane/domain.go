@@ -184,15 +184,16 @@ type ApplicationComponent struct {
 
 // Deployment tracks an asynchronous attempt to provision and run an ApplicationVersion.
 type Deployment struct {
-	ID            string           `json:"id"`
-	ApplicationID string           `json:"application_id"`
-	VersionID     string           `json:"version_id"`
-	Environment   string           `json:"environment"`
-	Status        DeploymentStatus `json:"status"`
-	ErrorMessage  string           `json:"error_message,omitempty"`
-	TriggeredBy   string           `json:"triggered_by"`
-	StartedAt     time.Time        `json:"started_at"`
-	FinishedAt    *time.Time       `json:"finished_at,omitempty"`
+	ID             string           `json:"id"`
+	ApplicationID  string           `json:"application_id"`
+	VersionID      string           `json:"version_id"`
+	Environment    string           `json:"environment"`
+	IdempotencyKey string           `json:"idempotency_key,omitempty"`
+	Status         DeploymentStatus `json:"status"`
+	ErrorMessage   string           `json:"error_message,omitempty"`
+	TriggeredBy    string           `json:"triggered_by"`
+	StartedAt      time.Time        `json:"started_at"`
+	FinishedAt     *time.Time       `json:"finished_at,omitempty"`
 }
 
 // ApplicationFilter defines optional query parameters for listing tenant applications.
@@ -200,4 +201,42 @@ type ApplicationFilter struct {
 	OwnerID     string    // When set, returns only apps where OwnerID has role 'owner'
 	Environment string    // Optional filter: development, staging, production
 	Status      AppStatus // Optional filter: created, configured, ready_for_deployment, deployed, failed, suspended, deleted
+}
+
+// DeploymentJobStatus tracks the execution state of an asynchronous queue item.
+type DeploymentJobStatus string
+
+const (
+	JobStatusPending   DeploymentJobStatus = "pending"
+	JobStatusRunning   DeploymentJobStatus = "running"
+	JobStatusCompleted DeploymentJobStatus = "completed"
+	JobStatusFailed    DeploymentJobStatus = "failed"
+)
+
+// DeploymentJob represents a durable background work item processed by a DeploymentWorker.
+type DeploymentJob struct {
+	ID             string              `json:"id"`
+	DeploymentID   string              `json:"deployment_id"`
+	ApplicationID  string              `json:"application_id"`
+	VersionID      string              `json:"version_id"`
+	Status         DeploymentJobStatus `json:"status"`
+	Attempts       int                 `json:"attempts"`
+	MaxAttempts    int                 `json:"max_attempts"`
+	LockedBy       string              `json:"locked_by,omitempty"`
+	LeaseExpiresAt *time.Time          `json:"lease_expires_at,omitempty"`
+	LastError      string              `json:"last_error,omitempty"`
+	CreatedAt      time.Time           `json:"created_at"`
+	UpdatedAt      time.Time           `json:"updated_at"`
+	CompletedAt    *time.Time          `json:"completed_at,omitempty"`
+}
+
+// DeploymentLog records a chronological diagnostic entry emitted during deployment execution.
+type DeploymentLog struct {
+	ID            string    `json:"id"`
+	DeploymentID  string    `json:"deployment_id"`
+	ApplicationID string    `json:"application_id"`
+	Level         string    `json:"level"`
+	Stage         string    `json:"stage"`
+	Message       string    `json:"message"`
+	CreatedAt     time.Time `json:"created_at"`
 }

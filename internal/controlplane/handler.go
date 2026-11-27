@@ -600,7 +600,7 @@ func (h *Handler) handleCreateDeployment(w http.ResponseWriter, r *http.Request)
 		writeError(w, r, err)
 		return
 	}
-	dep, err := h.svc.CreateDeployment(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), in)
+	dep, _, err := h.svc.CreateDeployment(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), in)
 	if err != nil {
 		writeError(w, r, err)
 		return

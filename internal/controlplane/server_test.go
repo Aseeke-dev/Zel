@@ -1,4 +1,4 @@
-//go:build ignore
+//go:build integration
 
 package controlplane_test
 
@@ -119,6 +119,29 @@ func doJSON(t *testing.T, client *http.Client, method, url, token string, header
 	return resp, parsed
 }
 
+func doRawJSON(t *testing.T, client *http.Client, method, url, token, contentType, body string) (*http.Response, map[string]any) {
+	t.Helper()
+
+	req, err := http.NewRequest(method, url, bytes.NewBufferString(body))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Content-Type", contentType)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("execute request %s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+
+	var parsed map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&parsed)
+	return resp, parsed
+}
+
 func onboardTenant(t *testing.T, ts *httptest.Server, email, name, slug string) (apiKey, workspaceID, devID string) {
 	t.Helper()
 
@@ -135,6 +158,210 @@ func onboardTenant(t *testing.T, ts *httptest.Server, email, name, slug string) 
 	ws := data["workspace"].(map[string]any)
 	dev := data["developer"].(map[string]any)
 	return apiKey, ws["id"].(string), dev["id"].(string)
+}
+
+func TestPostgresApplicationDescriptorEngineAndLifecycle(t *testing.T) {
+	ts, _ := setupTestServer(t)
+	key, _, _ := onboardTenant(t, ts, "descriptor@zel.dev", "Descriptor", "descriptor-ws")
+
+	createResp, app := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", key, nil, map[string]string{
+		"name": "NexaMarket",
+	})
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 creating application, got %d: %v", createResp.StatusCode, app)
+	}
+	appID := app["id"].(string)
+
+	validDescriptor := `apiVersion: platform.example/v1
+application:
+  name: NexaMarket
+  description: AI-powered ecommerce platform
+  version: 1.0.0
+components:
+  backend:
+    type: compute
+    runtime: python
+    framework: fastapi
+    port: 8000
+  database:
+    type: database
+    engine: postgresql
+interfaces:
+  - protocol: rest
+  - protocol: mcp
+capabilities:
+  - name: search_products
+    description: Search available products
+`
+
+	lifecycleResp, lifecycle := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/lifecycle", key, nil, nil)
+	if lifecycleResp.StatusCode != http.StatusOK || lifecycle["status"] != "created" {
+		t.Fatalf("expected initial created lifecycle state, got status=%d body=%v", lifecycleResp.StatusCode, lifecycle)
+	}
+
+	validateResp, validated := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/manifest:validate", key, nil, map[string]string{
+		"manifest_yaml": validDescriptor,
+	})
+	if validateResp.StatusCode != http.StatusOK || validated["valid"] != true {
+		t.Fatalf("expected valid descriptor validation, got status=%d body=%v", validateResp.StatusCode, validated)
+	}
+
+	invalidDescriptor := `apiVersion: platform.example/v1
+application:
+  description: Missing required name
+components:
+  backend:
+    type: compute
+  database:
+    type: database
+    engine: mysql
+interfaces:
+  - protocol: graphql
+`
+	invalidResp, invalid := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/manifest:validate", key, nil, map[string]string{
+		"manifest_yaml": invalidDescriptor,
+	})
+	if invalidResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid descriptor, got %d: %v", invalidResp.StatusCode, invalid)
+	}
+	invalidError, ok := invalid["error"].(map[string]any)
+	if !ok || invalidError["code"] != "invalid_manifest" {
+		t.Fatalf("expected invalid_manifest error, got %v", invalid)
+	}
+	details, ok := invalidError["details"].([]any)
+	if !ok {
+		t.Fatalf("expected field-level validation details, got %v", invalidError)
+	}
+	invalidFields := make(map[string]bool, len(details))
+	for _, detail := range details {
+		fieldError, ok := detail.(map[string]any)
+		if ok {
+			invalidFields[fieldError["field"].(string)] = true
+		}
+	}
+	for _, field := range []string{"application.name", "components.backend.runtime", "components.database.engine", "interfaces[0].protocol"} {
+		if !invalidFields[field] {
+			t.Errorf("expected useful validation detail for %q, got %v", field, details)
+		}
+	}
+
+	// Upload raw agent.yaml bytes, rather than only testing the JSON envelope.
+	registerResp, registered := doRawJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/descriptor", key, "application/yaml", validDescriptor)
+	if registerResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 registering descriptor, got %d: %v", registerResp.StatusCode, registered)
+	}
+	v1 := registered["version"].(map[string]any)
+	v1ID := v1["id"].(string)
+	if v1["version_number"].(float64) != 1 || v1["semantic_version"] != "1.0.0" {
+		t.Fatalf("expected registered version 1.0.0 as version number 1, got %v", v1)
+	}
+	if registered["application"].(map[string]any)["status"] != "configured" {
+		t.Fatalf("expected descriptor registration to configure app, got %v", registered["application"])
+	}
+	components := registered["components"].([]any)
+	if len(components) != 2 {
+		t.Fatalf("expected two registered components, got %v", components)
+	}
+	backend := components[0].(map[string]any)
+	if backend["name"] != "backend" || backend["component_type"] != "compute" ||
+		backend["runtime"] != "python" || backend["framework"] != "fastapi" {
+		t.Fatalf("expected backend compute component to be registered from descriptor, got %v", backend)
+	}
+	database := components[1].(map[string]any)
+	databaseConfig := database["config"].(map[string]any)
+	if database["name"] != "database" || database["component_type"] != "database" ||
+		databaseConfig["engine"] != "postgresql" {
+		t.Fatalf("expected PostgreSQL database component to be registered from descriptor, got %v", database)
+	}
+
+	getV1Resp, getV1 := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID+"/descriptor", key, nil, nil)
+	if getV1Resp.StatusCode != http.StatusOK || getV1["manifest_yaml"] != validDescriptor {
+		t.Fatalf("expected retrievable v1 descriptor snapshot, got status=%d body=%v", getV1Resp.StatusCode, getV1)
+	}
+	v1Components := getV1["components"].([]any)
+	if len(v1Components) != 2 {
+		t.Fatalf("expected v1 descriptor to include both components, got %v", v1Components)
+	}
+
+	transition := func(target, wantStatus string) map[string]any {
+		t.Helper()
+		resp, body := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/lifecycle", key, nil, map[string]string{
+			"status": target,
+		})
+		if resp.StatusCode != http.StatusOK || body["status"] != wantStatus {
+			t.Fatalf("expected lifecycle transition to %q, got status=%d body=%v", wantStatus, resp.StatusCode, body)
+		}
+		return body
+	}
+	transition("ready_for_deployment", "ready_for_deployment")
+	transition("deployed", "deployed")
+
+	updatedDescriptor := `apiVersion: platform.example/v1
+application:
+  name: NexaMarket
+  description: AI-powered ecommerce platform, updated
+  version: 1.1.0
+components:
+  backend:
+    type: compute
+    runtime: python
+    framework: fastapi
+    port: 8080
+  database:
+    type: database
+    engine: postgresql
+interfaces:
+  - protocol: rest
+  - protocol: mcp
+capabilities:
+  - name: search_products
+    description: Search available products
+`
+	updateResp, updated := doRawJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/descriptor", key, "application/yaml", updatedDescriptor)
+	if updateResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 registering updated descriptor, got %d: %v", updateResp.StatusCode, updated)
+	}
+	v2 := updated["version"].(map[string]any)
+	v2ID := v2["id"].(string)
+	if v2["version_number"].(float64) != 2 || v2["semantic_version"] != "1.1.0" {
+		t.Fatalf("expected updated descriptor to create version 2 (1.1.0), got %v", v2)
+	}
+	if updated["application"].(map[string]any)["status"] != "configured" {
+		t.Fatalf("expected new descriptor to return lifecycle to configured, got %v", updated["application"])
+	}
+
+	latestResp, latest := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/descriptor", key, nil, nil)
+	if latestResp.StatusCode != http.StatusOK ||
+		latest["version"].(map[string]any)["id"] != v2ID ||
+		latest["manifest_yaml"] != updatedDescriptor {
+		t.Fatalf("expected latest descriptor to be v2, got status=%d body=%v", latestResp.StatusCode, latest)
+	}
+	oldResp, old := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID+"/descriptor", key, nil, nil)
+	if oldResp.StatusCode != http.StatusOK || old["manifest_yaml"] != validDescriptor ||
+		old["version"].(map[string]any)["semantic_version"] != "1.0.0" {
+		t.Fatalf("expected v1 descriptor to remain unchanged, got status=%d body=%v", oldResp.StatusCode, old)
+	}
+
+	illegalResp, illegal := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/lifecycle", key, nil, map[string]string{
+		"status": "deployed",
+	})
+	if illegalResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected invalid configured-to-deployed transition to return 400, got %d: %v", illegalResp.StatusCode, illegal)
+	}
+	transition("ready_for_deployment", "ready_for_deployment")
+	transition("deployed", "deployed")
+	transition("suspended", "suspended")
+	transition("deployed", "deployed")
+	transition("failed", "failed")
+	transition("configured", "configured")
+	transition("deleted", "deleted")
+
+	deletedResp, deleted := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/lifecycle", key, nil, map[string]string{
+		"status": "configured",
+	})
+	if deletedResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected deleted lifecycle state to be terminal, got %d: %v", deletedResp.StatusCode, deleted)
+	}
 }
 
 func TestPostgresOnboardingAndCrossTenantIsolation(t *testing.T) {

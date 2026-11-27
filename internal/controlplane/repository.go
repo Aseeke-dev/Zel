@@ -1,6 +1,9 @@
 package controlplane
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Repository defines the persistence contract for Zel's control plane.
 // Every application-scoped method requires both workspaceID and developerID so
@@ -39,12 +42,23 @@ type Repository interface {
 	GetLatestApplicationVersion(ctx context.Context, workspaceID, developerID, appID string) (ApplicationVersion, error)
 	ListApplicationVersions(ctx context.Context, workspaceID, developerID, appID string) ([]ApplicationVersion, error)
 
-	// Application Component Registration
+	// Application Component Registration & Queries
 	RegisterComponent(ctx context.Context, workspaceID, developerID string, comp ApplicationComponent) error
 	ListComponents(ctx context.Context, workspaceID, developerID, appID, versionID string) ([]ApplicationComponent, error)
+	ListLatestApplicationComponents(ctx context.Context, workspaceID, developerID, appID string) ([]ApplicationComponent, error)
 
-	// Deployment Records & Status Tracking
-	CreateDeployment(ctx context.Context, workspaceID, developerID string, dep Deployment) error
+	// Idempotent Deployment Records, Logs & Async Job Queue
+	CreateDeploymentWithJob(ctx context.Context, workspaceID, developerID string, dep Deployment) (Deployment, bool, error)
 	GetDeployment(ctx context.Context, workspaceID, developerID, deploymentID string) (Deployment, error)
 	ListDeployments(ctx context.Context, workspaceID, developerID, appID string) ([]Deployment, error)
+	ListDeploymentLogs(ctx context.Context, workspaceID, developerID, deploymentID string) ([]DeploymentLog, error)
+
+	// Background Worker Queue Operations (short-lived transactional methods)
+	ClaimNextDeploymentJob(ctx context.Context, workerID string, leaseDuration time.Duration) (DeploymentJob, bool, error)
+	GetVersionForWorker(ctx context.Context, versionID string) (ApplicationVersion, error)
+	ListComponentsForWorker(ctx context.Context, versionID string) ([]ApplicationComponent, error)
+	UpdateDeploymentProgress(ctx context.Context, deploymentID string, status DeploymentStatus, stage, level, message string) error
+	UpdateComponentProviderBinding(ctx context.Context, componentID string, binding map[string]any, status string) error
+	CompleteDeploymentJob(ctx context.Context, jobID, deploymentID, applicationID, message string) error
+	FailDeploymentJob(ctx context.Context, jobID, deploymentID, applicationID, errMsg string) error
 }
