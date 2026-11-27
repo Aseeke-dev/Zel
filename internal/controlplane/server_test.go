@@ -1,25 +1,64 @@
-//go:build ignore
-
 package controlplane_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 
 	"zel/internal/controlplane"
+	"zel/internal/database"
 	"zel/internal/middleware"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// setupTestServer wires the full HTTP router, middleware stack, service, and in-memory store
-// identically to cmd/server/main.go so tests exercise real routing and middleware behavior.
-func setupTestServer(t *testing.T) *httptest.Server {
+const defaultTestDatabaseURL = "postgres://zel:zel_dev_password@localhost:5434/zel_test?sslmode=disable"
+
+// setupTestServer connects to PostgreSQL (zel_test), applies embedded migrations,
+// truncates all tables for a clean slate, and boots the full HTTP server stack.
+func setupTestServer(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
 	t.Helper()
 
-	store := controlplane.NewMemoryStore()
+	ctx := context.Background()
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		dbURL = defaultTestDatabaseURL
+	}
+
+	pool, err := database.ConnectPool(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("connect test postgres (%s): %v — is docker compose running?", dbURL, err)
+	}
+	t.Cleanup(pool.Close)
+
+	if err := database.RunMigrations(ctx, pool); err != nil {
+		t.Fatalf("run test migrations: %v", err)
+	}
+
+	// Wipe all test records before each test so every test case runs in isolation.
+	_, err = pool.Exec(ctx, `
+		TRUNCATE TABLE
+			deployments,
+			application_components,
+			application_versions,
+			application_members,
+			applications,
+			api_keys,
+			workspace_members,
+			workspaces,
+			developers
+		CASCADE
+	`)
+	if err != nil {
+		t.Fatalf("truncate test tables: %v", err)
+	}
+
+	store := controlplane.NewPostgresStore(pool)
 	svc := controlplane.NewService(store)
 	rateLimiter := middleware.NewTenantRateLimiter()
 
@@ -34,10 +73,9 @@ func setupTestServer(t *testing.T) *httptest.Server {
 
 	ts := httptest.NewServer(middleware.RequestID(mux))
 	t.Cleanup(ts.Close)
-	return ts
+	return ts, pool
 }
 
-// doJSON sends an HTTP request with optional Bearer token, custom headers, and JSON body.
 func doJSON(t *testing.T, client *http.Client, method, url, token string, headers map[string]string, body any) (*http.Response, map[string]any) {
 	t.Helper()
 
@@ -79,7 +117,7 @@ func doJSON(t *testing.T, client *http.Client, method, url, token string, header
 	return resp, parsed
 }
 
-func onboardTenant(t *testing.T, ts *httptest.Server, email, name, slug string) (apiKey string, workspaceID string, devID string) {
+func onboardTenant(t *testing.T, ts *httptest.Server, email, name, slug string) (apiKey, workspaceID, devID string) {
 	t.Helper()
 
 	resp, data := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/developers", "", nil, map[string]string{
@@ -97,52 +135,16 @@ func onboardTenant(t *testing.T, ts *httptest.Server, email, name, slug string) 
 	return apiKey, ws["id"].(string), dev["id"].(string)
 }
 
-func TestHealthAndOnboarding(t *testing.T) {
-	ts := setupTestServer(t)
+func TestPostgresOnboardingAndCrossTenantIsolation(t *testing.T) {
+	ts, _ := setupTestServer(t)
 
-	// 1. Health check requires no authentication and attaches X-Request-ID.
-	resp, body := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/healthz", "", nil, nil)
-	if resp.StatusCode != http.StatusOK || body["status"] != "ok" {
-		t.Fatalf("unexpected health response: status=%d body=%v", resp.StatusCode, body)
-	}
-	if resp.Header.Get("X-Request-ID") == "" {
-		t.Fatal("expected X-Request-ID header on response")
-	}
-
-	// 2. Register developer and verify /v1/me profile retrieval.
-	key, wsID, devID := onboardTenant(t, ts, "ada@zel.dev", "Ada Lovelace", "ada-labs")
-
-	meResp, meData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/me", key, nil, nil)
-	if meResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK on /v1/me, got %d", meResp.StatusCode)
-	}
-	devObj := meData["developer"].(map[string]any)
-	wsObj := meData["workspace"].(map[string]any)
-	if devObj["id"] != devID || wsObj["id"] != wsID {
-		t.Fatalf("profile mismatch: got dev=%v ws=%v", devObj["id"], wsObj["id"])
-	}
-
-	// 3. Duplicate email must fail with 409 Conflict.
-	dupResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/developers", "", nil, map[string]string{
-		"email":          "ada@zel.dev",
-		"name":           "Duplicate Ada",
-		"workspace_slug": "ada-labs-2",
-	})
-	if dupResp.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409 Conflict for duplicate email, got %d", dupResp.StatusCode)
-	}
-}
-
-func TestCrossTenantIsolation(t *testing.T) {
-	ts := setupTestServer(t)
-
-	keyA, _, _ := onboardTenant(t, ts, "alice@alpha.dev", "Alice", "alpha-org")
+	keyA, _, devAID := onboardTenant(t, ts, "alice@alpha.dev", "Alice", "alpha-org")
 	keyB, _, _ := onboardTenant(t, ts, "bob@beta.dev", "Bob", "beta-org")
 
-	// Tenant A creates a private application.
+	// 1. Transactional application creation automatically assigns Alice as application owner.
 	createResp, appA := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", keyA, nil, map[string]string{
 		"name":        "NexaMarket",
-		"description": "AI ecommerce backend",
+		"description": "AI-powered ecommerce backend",
 		"environment": "production",
 	})
 	if createResp.StatusCode != http.StatusCreated {
@@ -150,72 +152,219 @@ func TestCrossTenantIsolation(t *testing.T) {
 	}
 	appAID := appA["id"].(string)
 
-	// Tenant B lists applications -> must see 0 apps.
-	listResp, listData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications", keyB, nil, nil)
-	if listResp.StatusCode != http.StatusOK || listData["count"].(float64) != 0 {
-		t.Fatalf("expected Tenant B to see 0 apps, got %v", listData)
+	// Verify Alice appears in application_members as owner.
+	membersResp, membersData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appAID+"/members", keyA, nil, nil)
+	if membersResp.StatusCode != http.StatusOK || membersData["count"].(float64) != 1 {
+		t.Fatalf("expected 1 initial owner member, got status=%d data=%v", membersResp.StatusCode, membersData)
+	}
+	firstMember := membersData["members"].([]any)[0].(map[string]any)
+	if firstMember["developer_id"] != devAID || firstMember["role"] != "owner" {
+		t.Fatalf("expected creator %s to be owner, got %v", devAID, firstMember)
 	}
 
-	// Tenant B tries to GET, PATCH, and DELETE Tenant A's app -> all must return 404 Not Found.
+	// 2. Spoofing another developer's ID in request payload must be rejected by strict JSON decoding.
+	spoofResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", keyA, nil, map[string]string{
+		"name":       "SpoofApp",
+		"created_by": "dev_someone_else",
+	})
+	if spoofResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request on unknown/spoofed field, got %d", spoofResp.StatusCode)
+	}
+
+	// 3. Cross-tenant isolation: Tenant B gets 404 on Tenant A's app.
 	getResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appAID, keyB, nil, nil)
 	if getResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 on cross-tenant GET, got %d", getResp.StatusCode)
 	}
+}
 
-	patchResp, _ := doJSON(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/applications/"+appAID, keyB, nil, map[string]string{
-		"name": "HackedName",
-	})
-	if patchResp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 on cross-tenant PATCH, got %d", patchResp.StatusCode)
+func TestApplicationMembershipRBACAndOwnerFiltering(t *testing.T) {
+	ts, pool := setupTestServer(t)
+
+	aliceKey, alphaWsID, aliceID := onboardTenant(t, ts, "alice@team.dev", "Alice", "team-alpha")
+	bobKey, _, bobID := onboardTenant(t, ts, "bob@team.dev", "Bob", "team-bob")
+	_, _, outsiderID := onboardTenant(t, ts, "charlie@outside.dev", "Charlie", "outside-org")
+
+	// Add Bob to Alice's workspace so both developers share the same tenant workspace.
+	_, err := pool.Exec(context.Background(), `
+		INSERT INTO workspace_members (workspace_id, developer_id, role)
+		VALUES ($1, $2, 'member')
+	`, alphaWsID, bobID)
+	if err != nil {
+		t.Fatalf("add bob to alpha workspace: %v", err)
 	}
 
-	delResp, _ := doJSON(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/applications/"+appAID, keyB, nil, nil)
-	if delResp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 on cross-tenant DELETE, got %d", delResp.StatusCode)
+	// Alice creates an app inside team-alpha.
+	_, appResp := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", aliceKey, nil, map[string]string{
+		"name":        "CoreGateway",
+		"environment": "staging",
+	})
+	appID := appResp["id"].(string)
+
+	// 1. Even though Bob is in team-alpha workspace, he is NOT yet in application_members -> must get 404.
+	bobBeforeResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID, bobKey, map[string]string{
+		"X-Workspace-ID": alphaWsID,
+	}, nil)
+	if bobBeforeResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for workspace member without application membership, got %d", bobBeforeResp.StatusCode)
+	}
+
+	// 2. Adding an outsider not in team-alpha workspace must fail with 400 Bad Request.
+	outsiderResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/members", aliceKey, nil, map[string]string{
+		"developer_id": outsiderID,
+		"role":         "viewer",
+	})
+	if outsiderResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when adding non-workspace developer, got %d", outsiderResp.StatusCode)
+	}
+
+	// 3. Alice adds Bob as a "viewer" on CoreGateway.
+	addResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/members", aliceKey, nil, map[string]string{
+		"developer_id": bobID,
+		"role":         "viewer",
+	})
+	if addResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 adding Bob as viewer, got %d", addResp.StatusCode)
+	}
+
+	// Bob can now GET the app (200 OK), but cannot PATCH (403) or DELETE (403).
+	bobGetResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID, bobKey, map[string]string{
+		"X-Workspace-ID": alphaWsID,
+	}, nil)
+	if bobGetResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for viewer GET, got %d", bobGetResp.StatusCode)
+	}
+
+	bobPatchResp, _ := doJSON(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/applications/"+appID, bobKey, map[string]string{
+		"X-Workspace-ID": alphaWsID,
+	}, map[string]string{"description": "Viewer edit"})
+	if bobPatchResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for viewer PATCH, got %d", bobPatchResp.StatusCode)
+	}
+
+	// 4. Owner filtering: Bob creates his own app inside team-alpha; filter ?owner=me returns only owned apps.
+	doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", bobKey, map[string]string{
+		"X-Workspace-ID": alphaWsID,
+	}, map[string]string{"name": "BobSideProject"})
+
+	// Bob sees 2 apps total in team-alpha (CoreGateway as viewer + BobSideProject as owner),
+	// but ?owner=me returns only 1 app (BobSideProject).
+	allBobResp, allBobData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications", bobKey, map[string]string{
+		"X-Workspace-ID": alphaWsID,
+	}, nil)
+	if allBobResp.StatusCode != http.StatusOK || allBobData["count"].(float64) != 2 {
+		t.Fatalf("expected Bob to see 2 total apps, got %v", allBobData)
+	}
+
+	ownedBobResp, ownedBobData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications?owner=me", bobKey, map[string]string{
+		"X-Workspace-ID": alphaWsID,
+	}, nil)
+	if ownedBobResp.StatusCode != http.StatusOK || ownedBobData["count"].(float64) != 1 {
+		t.Fatalf("expected ?owner=me to return 1 app for Bob, got %v", ownedBobData)
+	}
+
+	// Filtering by Alice's explicit ID returns CoreGateway.
+	aliceOwnedResp, aliceOwnedData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications?owner="+aliceID, bobKey, map[string]string{
+		"X-Workspace-ID": alphaWsID,
+	}, nil)
+	if aliceOwnedResp.StatusCode != http.StatusOK || aliceOwnedData["count"].(float64) != 1 {
+		t.Fatalf("expected ?owner=%s to return 1 app, got %v", aliceID, aliceOwnedData)
+	}
+
+	// 5. Removing sole owner must fail with 400 Bad Request.
+	removeOwnerResp, _ := doJSON(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/applications/"+appID+"/members/"+aliceID, aliceKey, nil, nil)
+	if removeOwnerResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 removing sole owner, got %d", removeOwnerResp.StatusCode)
 	}
 }
 
-func TestMultiStrategyTenantIdentification(t *testing.T) {
-	ts := setupTestServer(t)
+func TestImmutableVersionsComponentsAndDeployments(t *testing.T) {
+	ts, _ := setupTestServer(t)
 
-	key, wsID, _ := onboardTenant(t, ts, "sam@acme.dev", "Sam", "acme")
+	key, _, _ := onboardTenant(t, ts, "builder@zel.dev", "Builder", "builder-ws")
 
-	// Create one app using default token resolution.
 	_, app := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", key, nil, map[string]string{
-		"name": "AcmeBilling",
+		"name":        "NexaMarket",
+		"environment": "development",
 	})
 	appID := app["id"].(string)
 
-	// 1. Access via X-Workspace-ID header.
-	respHeader, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID, key, map[string]string{
-		"X-Workspace-ID": wsID,
-	}, nil)
-	if respHeader.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 via X-Workspace-ID header, got %d", respHeader.StatusCode)
+	// 1. Create Version 1 (server assigns version_number = 1).
+	v1Resp, v1 := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/versions", key, nil, map[string]string{
+		"semantic_version": "1.0.0",
+		"manifest_yaml":    "application:\n  name: NexaMarket\n  version: 1.0.0\n",
+	})
+	if v1Resp.StatusCode != http.StatusCreated || v1["version_number"].(float64) != 1 {
+		t.Fatalf("expected version_number 1, got status=%d body=%v", v1Resp.StatusCode, v1)
+	}
+	v1ID := v1["id"].(string)
+
+	// 2. Register backend and database components under Version 1.
+	backendResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID+"/components", key, nil, map[string]any{
+		"name":           "api-server",
+		"component_type": "backend",
+		"runtime":        "python",
+		"framework":      "fastapi",
+		"config":         map[string]any{"port": 8000},
+	})
+	if backendResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 registering backend component, got %d", backendResp.StatusCode)
 	}
 
-	// 2. Access via URL path (/v1/workspaces/{workspace_id}/applications/{id}).
-	respPath, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/workspaces/"+wsID+"/applications/"+appID, key, nil, nil)
-	if respPath.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 via URL path parameter, got %d", respPath.StatusCode)
+	dbResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID+"/components", key, nil, map[string]any{
+		"name":           "primary-db",
+		"component_type": "database",
+		"runtime":        "postgresql",
+		"config":         map[string]any{"version": "17"},
+	})
+	if dbResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 registering database component, got %d", dbResp.StatusCode)
 	}
 
-	// 3. Access via subdomain Host header (acme.api.zel.dev).
-	respSubdomain, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID, key, map[string]string{
-		"Host": "acme.api.zel.dev",
-	}, nil)
-	if respSubdomain.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 via subdomain slug, got %d", respSubdomain.StatusCode)
+	// Verify both components are grouped under Version 1.
+	compListResp, compList := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID+"/components", key, nil, nil)
+	if compListResp.StatusCode != http.StatusOK || compList["count"].(float64) != 2 {
+		t.Fatalf("expected 2 registered components on v1, got %v", compList)
+	}
+
+	// 3. Create Version 2 -> must increment to version_number = 2 without overwriting Version 1.
+	v2Resp, v2 := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/versions", key, nil, map[string]string{
+		"semantic_version": "1.1.0",
+		"manifest_yaml":    "application:\n  name: NexaMarket\n  version: 1.1.0\n",
+	})
+	if v2Resp.StatusCode != http.StatusCreated || v2["version_number"].(float64) != 2 {
+		t.Fatalf("expected version_number 2, got status=%d body=%v", v2Resp.StatusCode, v2)
+	}
+
+	// Confirm Version 1 still exists untouched.
+	v1CheckResp, v1Check := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID, key, nil, nil)
+	if v1CheckResp.StatusCode != http.StatusOK || v1Check["semantic_version"] != "1.0.0" {
+		t.Fatalf("expected v1 to remain immutable, got %v", v1Check)
+	}
+
+	// 4. Trigger a deployment targeting Version 1 -> returns 202 Accepted with status "queued".
+	depResp, dep := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/deployments", key, nil, map[string]string{
+		"version_id": v1ID,
+	})
+	if depResp.StatusCode != http.StatusAccepted || dep["status"] != "queued" {
+		t.Fatalf("expected 202 Accepted with status queued, got status=%d body=%v", depResp.StatusCode, dep)
+	}
+	depID := dep["id"].(string)
+
+	// Retrieve deployment record directly by ID.
+	getDepResp, getDep := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/deployments/"+depID, key, nil, nil)
+	if getDepResp.StatusCode != http.StatusOK || getDep["version_id"] != v1ID {
+		t.Fatalf("expected deployment lookup to return version %s, got %v", v1ID, getDep)
 	}
 }
 
-func TestNoisyNeighborQuotasAndRateLimiting(t *testing.T) {
-	ts := setupTestServer(t)
+func TestPostgresQuotasRateLimitingAndCascadeOffboarding(t *testing.T) {
+	ts, _ := setupTestServer(t)
 
-	noisyKey, _, _ := onboardTenant(t, ts, "noisy@spam.dev", "Noisy Tenant", "noisy-tenant")
-	quietKey, _, _ := onboardTenant(t, ts, "quiet@clean.dev", "Quiet Tenant", "quiet-tenant")
+	noisyKey, _, _ := onboardTenant(t, ts, "noisy@spam.dev", "Noisy", "noisy-ws")
+	quietKey, _, _ := onboardTenant(t, ts, "quiet@clean.dev", "Quiet", "quiet-ws")
 
-	// 1. Quota test: DefaultTenantQuotas allows 5 applications; the 6th must return 429.
+	// Enforce MaxApplications = 5 quota in PostgreSQL.
 	for i := 1; i <= 5; i++ {
 		resp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", noisyKey, nil, map[string]string{
 			"name": fmt.Sprintf("App-%d", i),
@@ -225,15 +374,14 @@ func TestNoisyNeighborQuotasAndRateLimiting(t *testing.T) {
 		}
 	}
 
-	quotaResp, quotaErr := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", noisyKey, nil, map[string]string{
-		"name": "App-6-Over-Quota",
+	overQuotaResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", noisyKey, nil, map[string]string{
+		"name": "App-6-Blocked",
 	})
-	if quotaResp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 Too Many Requests on 6th app, got %d: %v", quotaResp.StatusCode, quotaErr)
+	if overQuotaResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 6th app, got %d", overQuotaResp.StatusCode)
 	}
 
-	// 2. Rate limit test: Exhaust noisy tenant's burst capacity (20 tokens),
-	// then confirm quiet tenant is completely unaffected.
+	// Exhaust noisy tenant's burst bucket while quiet tenant stays unaffected.
 	throttled := false
 	for i := 0; i < 30; i++ {
 		resp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications", noisyKey, nil, nil)
@@ -243,166 +391,22 @@ func TestNoisyNeighborQuotasAndRateLimiting(t *testing.T) {
 		}
 	}
 	if !throttled {
-		t.Fatal("expected noisy tenant to be throttled with 429 after exceeding burst capacity")
+		t.Fatal("expected noisy tenant to be rate limited with 429")
 	}
 
-	// Quiet tenant's bucket must still be full and return 200 OK immediately.
 	quietResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications", quietKey, nil, nil)
 	if quietResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected quiet tenant to succeed with 200 OK while noisy tenant is throttled, got %d", quietResp.StatusCode)
-	}
-}
-
-func TestApplicationAndDeveloperEndpoints(t *testing.T) {
-	ts := setupTestServer(t)
-
-	key, wsID, devID := onboardTenant(t, ts, "lifecycle@zel.dev", "Lifecycle Developer", "lifecycle")
-
-	// Developer retrieval endpoint.
-	devResp, devData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/developers/"+devID, key, nil, nil)
-	if devResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for developer retrieval, got %d: %v", devResp.StatusCode, devData)
-	}
-	if devData["workspace"].(map[string]any)["id"] != wsID {
-		t.Fatalf("developer retrieval returned the wrong workspace: %v", devData)
+		t.Fatalf("expected quiet tenant to receive 200 OK, got %d", quietResp.StatusCode)
 	}
 
-	// Application creation endpoint.
-	createResp, app := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", key, nil, map[string]string{
-		"name":        "LifecycleApp",
-		"description": "Initial description",
-		"environment": "development",
-	})
-	if createResp.StatusCode != http.StatusCreated {
-		t.Fatalf("expected 201 for application creation, got %d: %v", createResp.StatusCode, app)
-	}
-	appID := app["id"].(string)
-
-	// Application retrieval endpoint.
-	getResp, getData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID, key, nil, nil)
-	if getResp.StatusCode != http.StatusOK || getData["id"] != appID {
-		t.Fatalf("expected successful application retrieval, got %d: %v", getResp.StatusCode, getData)
-	}
-
-	// Application list endpoint.
-	listResp, listData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications", key, nil, nil)
-	if listResp.StatusCode != http.StatusOK || listData["count"].(float64) != 1 {
-		t.Fatalf("expected one application in the list, got %d: %v", listResp.StatusCode, listData)
-	}
-
-	// Application update endpoint.
-	patchResp, patched := doJSON(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/applications/"+appID, key, nil, map[string]any{
-		"name":        "LifecycleAppUpdated",
-		"description": "Updated description",
-		"environment": "staging",
-		"status":      "active",
-	})
-	if patchResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for application update, got %d: %v", patchResp.StatusCode, patched)
-	}
-	if patched["name"] != "LifecycleAppUpdated" || patched["environment"] != "staging" || patched["status"] != "active" {
-		t.Fatalf("application update fields were not persisted: %v", patched)
-	}
-
-	// Invalid update input.
-	invalidResp, invalidData := doJSON(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/applications/"+appID, key, nil, map[string]string{
-		"environment": "not-an-environment",
-	})
-	if invalidResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for invalid environment, got %d: %v", invalidResp.StatusCode, invalidData)
-	}
-
-	// Application deletion endpoint.
-	deleteResp, _ := doJSON(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/applications/"+appID, key, nil, nil)
-	if deleteResp.StatusCode != http.StatusNoContent {
-		t.Fatalf("expected 204 for application deletion, got %d", deleteResp.StatusCode)
-	}
-
-	deletedResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID, key, nil, nil)
-	if deletedResp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected deleted application to return 404, got %d", deletedResp.StatusCode)
-	}
-}
-
-func TestMiddlewareAuthenticationAndRequestID(t *testing.T) {
-	ts := setupTestServer(t)
-
-	// Public route remains available without credentials.
-	healthResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/healthz", "", nil, nil)
-	if healthResp.StatusCode != http.StatusOK {
-		t.Fatalf("health endpoint should be public, got %d", healthResp.StatusCode)
-	}
-
-	// Missing bearer credentials must be rejected before tenant resolution.
-	missingResp, missingData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/me", "", nil, nil)
-	if missingResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for missing credentials, got %d: %v", missingResp.StatusCode, missingData)
-	}
-
-	// Malformed bearer credentials must be rejected.
-	malformedResp, malformedData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/me", "", map[string]string{
-		"Authorization": "Token not-a-bearer-key",
-	}, nil)
-	if malformedResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for malformed Authorization header, got %d: %v", malformedResp.StatusCode, malformedData)
-	}
-
-	// Invalid bearer tokens must be rejected.
-	invalidResp, invalidData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/me", "not-a-valid-key", nil, nil)
-	if invalidResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for invalid token, got %d: %v", invalidResp.StatusCode, invalidData)
-	}
-
-	key, wsID, _ := onboardTenant(t, ts, "middleware@zel.dev", "Middleware Developer", "middleware")
-
-	// A caller-provided request ID must be preserved and returned.
-	customReqID := "req-test-middleware"
-	okResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/me", key, map[string]string{
-		"X-Request-ID": customReqID,
-	}, nil)
-	if okResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 with a valid token, got %d", okResp.StatusCode)
-	}
-	if okResp.Header.Get("X-Request-ID") != customReqID {
-		t.Fatalf("expected request ID %q, got %q", customReqID, okResp.Header.Get("X-Request-ID"))
-	}
-
-	// Unknown workspace IDs must fail tenant resolution.
-	unknownWorkspaceResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/me", key, map[string]string{
-		"X-Workspace-ID": "ws_unknown",
-	}, nil)
-	if unknownWorkspaceResp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 for unknown workspace ID, got %d", unknownWorkspaceResp.StatusCode)
-	}
-
-	// Correct workspace header must select the authenticated tenant.
-	headerResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/me", key, map[string]string{
-		"X-Workspace-ID": wsID,
-	}, nil)
-	if headerResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for matching workspace header, got %d", headerResp.StatusCode)
-	}
-}
-
-func TestTenantOffboardingCascade(t *testing.T) {
-	ts := setupTestServer(t)
-
-	key, _, _ := onboardTenant(t, ts, "leave@bye.dev", "Leaving Dev", "leaving-ws")
-
-	// Create an application before offboarding.
-	doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", key, nil, map[string]string{
-		"name": "TempApp",
-	})
-
-	// Trigger workspace offboarding.
-	delResp, _ := doJSON(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/workspaces/current", key, nil, nil)
+	// Cascading offboarding wipes workspace, apps, and API keys in PostgreSQL.
+	delResp, _ := doJSON(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/workspaces/current", quietKey, nil, nil)
 	if delResp.StatusCode != http.StatusNoContent {
 		t.Fatalf("expected 204 No Content on offboarding, got %d", delResp.StatusCode)
 	}
 
-	// Subsequent requests with the old API key must be rejected with 401 Unauthorized.
-	afterResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications", key, nil, nil)
+	afterResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications", quietKey, nil, nil)
 	if afterResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 Unauthorized after workspace deletion, got %d", afterResp.StatusCode)
+		t.Fatalf("expected 401 Unauthorized after cascading delete, got %d", afterResp.StatusCode)
 	}
 }

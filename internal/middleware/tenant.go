@@ -162,7 +162,9 @@ func extractSubdomainSlug(host string) string {
 func writeMiddlewareError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(map[string]any{
 		"error": map[string]string{
 			"code":       code,
 			"message":    message,
