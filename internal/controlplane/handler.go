@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,7 +47,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, protect func(http.Handler) 
 	mux.Handle("PATCH /v1/applications/{id}", protect(http.HandlerFunc(h.handleUpdateApplication)))
 	mux.Handle("DELETE /v1/applications/{id}", protect(http.HandlerFunc(h.handleDeleteApplication)))
 
-	// Application Descriptor Engine & Lifecycle State Machine (Week 3)
+	// Application Descriptor Engine & Lifecycle State Machine
 	mux.Handle("POST /v1/applications/{id}/manifest:validate", protect(http.HandlerFunc(h.handleValidateAppManifest)))
 	mux.Handle("POST /v1/applications/{id}/descriptor", protect(http.HandlerFunc(h.handleRegisterDescriptor)))
 	mux.Handle("GET /v1/applications/{id}/descriptor", protect(http.HandlerFunc(h.handleGetLatestDescriptor)))
@@ -63,13 +64,15 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, protect func(http.Handler) 
 	mux.Handle("POST /v1/applications/{id}/versions", protect(http.HandlerFunc(h.handleCreateVersion)))
 	mux.Handle("GET /v1/applications/{id}/versions", protect(http.HandlerFunc(h.handleListVersions)))
 	mux.Handle("GET /v1/applications/{id}/versions/{version_id}", protect(http.HandlerFunc(h.handleGetVersion)))
+	mux.Handle("GET /v1/applications/{id}/components", protect(http.HandlerFunc(h.handleListLatestComponents)))
 	mux.Handle("POST /v1/applications/{id}/versions/{version_id}/components", protect(http.HandlerFunc(h.handleRegisterComponent)))
 	mux.Handle("GET /v1/applications/{id}/versions/{version_id}/components", protect(http.HandlerFunc(h.handleListComponents)))
 
-	// Deployments
+	// Asynchronous Deployments & Execution Logs
 	mux.Handle("POST /v1/applications/{id}/deployments", protect(http.HandlerFunc(h.handleCreateDeployment)))
 	mux.Handle("GET /v1/applications/{id}/deployments", protect(http.HandlerFunc(h.handleListDeployments)))
 	mux.Handle("GET /v1/deployments/{id}", protect(http.HandlerFunc(h.handleGetDeployment)))
+	mux.Handle("GET /v1/deployments/{id}/logs", protect(http.HandlerFunc(h.handleListDeploymentLogs)))
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -141,6 +144,28 @@ func decodeStrictJSON(r *http.Request, dst any) error {
 		return fmt.Errorf("%w: request body is required", ErrInvalidInput)
 	}
 	dec := json.NewDecoder(io.LimitReader(r.Body, maxManifestBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("%w: request body must contain a single JSON object", ErrInvalidInput)
+	}
+	return nil
+}
+
+func decodeOptionalStrictJSON(r *http.Request, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxManifestBytes))
+	if err != nil {
+		return fmt.Errorf("%w: failed to read request body: %v", ErrInvalidInput, err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
@@ -554,6 +579,22 @@ func (h *Handler) handleGetVersion(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, ver)
 }
 
+func (h *Handler) handleListLatestComponents(w http.ResponseWriter, r *http.Request) {
+	tc, ok := mustTenant(w, r)
+	if !ok {
+		return
+	}
+	comps, err := h.svc.ListLatestComponents(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"components": comps,
+		"count":      len(comps),
+	})
+}
+
 func (h *Handler) handleRegisterComponent(w http.ResponseWriter, r *http.Request) {
 	tc, ok := mustTenant(w, r)
 	if !ok {
@@ -588,7 +629,7 @@ func (h *Handler) handleListComponents(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// --- Deployments ---
+// --- Asynchronous Deployments & Execution Logs ---
 
 func (h *Handler) handleCreateDeployment(w http.ResponseWriter, r *http.Request) {
 	tc, ok := mustTenant(w, r)
@@ -596,14 +637,19 @@ func (h *Handler) handleCreateDeployment(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var in CreateDeploymentInput
-	if err := decodeStrictJSON(r, &in); err != nil {
+	if err := decodeOptionalStrictJSON(r, &in); err != nil {
 		writeError(w, r, err)
 		return
 	}
-	dep, _, err := h.svc.CreateDeployment(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), in)
+	in.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+
+	dep, created, err := h.svc.CreateDeployment(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), in)
 	if err != nil {
 		writeError(w, r, err)
 		return
+	}
+	if !created {
+		w.Header().Set("X-Idempotent-Replay", "true")
 	}
 	writeJSON(w, http.StatusAccepted, dep)
 }
@@ -635,4 +681,22 @@ func (h *Handler) handleGetDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, dep)
+}
+
+func (h *Handler) handleListDeploymentLogs(w http.ResponseWriter, r *http.Request) {
+	tc, ok := mustTenant(w, r)
+	if !ok {
+		return
+	}
+	deploymentID := r.PathValue("id")
+	logs, err := h.svc.ListDeploymentLogs(r.Context(), tc.WorkspaceID, tc.DeveloperID, deploymentID)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deployment_id": deploymentID,
+		"logs":          logs,
+		"count":         len(logs),
+	})
 }
