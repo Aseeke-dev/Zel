@@ -11,6 +11,8 @@ const tenantContextKey contextKey = "zel_tenant_context"
 type TenantContext struct {
 	DeveloperID string
 	WorkspaceID string
+	Developer   Developer
+	Workspace   Workspace
 	Role        MemberRole
 	Quotas      TenantQuotas
 }

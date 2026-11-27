@@ -67,18 +67,26 @@ func TestConnectPoolAndRunMigrations(t *testing.T) {
 		t.Errorf("MinConns = %d, want 2", got)
 	}
 
-	for run := 1; run <= 2; run++ {
-		if err := database.RunMigrations(ctx, pool); err != nil {
-			t.Fatalf("run migrations (attempt %d): %v", run, err)
-		}
+	if err := database.RunMigrations(ctx, pool); err != nil {
+		t.Fatalf("run migrations the first time: %v", err)
 	}
 
-	var migrationCount int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&migrationCount); err != nil {
-		t.Fatalf("count recorded migrations: %v", err)
+	var migrationCountAfterFirstRun int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&migrationCountAfterFirstRun); err != nil {
+		t.Fatalf("count migrations after first run: %v", err)
 	}
-	if migrationCount != 1 {
-		t.Fatalf("recorded migrations = %d, want 1 after two runs", migrationCount)
+	if migrationCountAfterFirstRun == 0 {
+		t.Fatal("no migrations were recorded after the first run")
+	}
+	if err := database.RunMigrations(ctx, pool); err != nil {
+		t.Fatalf("run migrations a second time: %v", err)
+	}
+	var migrationCountAfterSecondRun int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&migrationCountAfterSecondRun); err != nil {
+		t.Fatalf("count migrations after second run: %v", err)
+	}
+	if migrationCountAfterSecondRun != migrationCountAfterFirstRun {
+		t.Fatalf("migration count after second run = %d, want unchanged at %d", migrationCountAfterSecondRun, migrationCountAfterFirstRun)
 	}
 
 	var developersTable string

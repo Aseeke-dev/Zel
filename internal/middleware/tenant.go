@@ -42,19 +42,27 @@ func TenantAuth(svc *controlplane.Service) func(http.Handler) http.Handler {
 				targetWorkspaceID = strings.TrimSpace(r.Header.Get("X-Workspace-ID"))
 			}
 
-			tc, err := svc.ResolveTenantAccess(r.Context(), rawKey, targetWorkspaceID, targetSlug)
+			dev, ws, member, err := svc.AuthenticateToken(r.Context(), rawKey, targetWorkspaceID, targetSlug)
 			if err != nil {
 				switch {
 				case errors.Is(err, controlplane.ErrUnauthorized):
 					writeMiddlewareError(w, r, http.StatusUnauthorized, "unauthorized", "invalid API key")
-				case errors.Is(err, controlplane.ErrNotFound):
-					writeMiddlewareError(w, r, http.StatusNotFound, "not_found", "workspace not found")
+				case errors.Is(err, controlplane.ErrForbidden):
+					writeMiddlewareError(w, r, http.StatusForbidden, "forbidden", "workspace access denied")
 				default:
 					writeMiddlewareError(w, r, http.StatusInternalServerError, "internal_error", "failed to resolve tenant context")
 				}
 				return
 			}
 
+			tc := controlplane.TenantContext{
+				DeveloperID: dev.ID,
+				WorkspaceID: ws.ID,
+				Developer:   dev,
+				Workspace:   ws,
+				Role:        member.Role,
+				Quotas:      ws.Quotas,
+			}
 			ctx := controlplane.WithTenant(r.Context(), tc)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
