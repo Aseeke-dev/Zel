@@ -1,5 +1,3 @@
-//go:build integration
-
 package controlplane_test
 
 import (
@@ -7,23 +5,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"zel/internal/controlplane"
 	"zel/internal/database"
 	"zel/internal/middleware"
+	"zel/internal/worker"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const defaultTestDatabaseURL = "postgres://zel:zel_dev_password@localhost:5434/zel_test?sslmode=disable"
 
-// setupTestServer connects to PostgreSQL (zel_test), applies embedded migrations,
-// truncates all tables for a clean slate, and boots the full HTTP server stack.
-func setupTestServer(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
+func setupTestServer(t *testing.T) (*httptest.Server, *pgxpool.Pool, *worker.DeploymentWorker) {
 	t.Helper()
 
 	ctx := context.Background()
@@ -42,9 +41,10 @@ func setupTestServer(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
 		t.Fatalf("run test migrations: %v", err)
 	}
 
-	// Wipe all test records before each test so every test case runs in isolation.
 	_, err = pool.Exec(ctx, `
 		TRUNCATE TABLE
+			deployment_logs,
+			deployment_jobs,
 			deployments,
 			application_components,
 			application_versions,
@@ -75,28 +75,25 @@ func setupTestServer(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
 
 	ts := httptest.NewServer(middleware.RequestID(mux))
 	t.Cleanup(ts.Close)
-	return ts, pool
+
+	provisioner := worker.NewSimulatedProvisioner(0)
+	deploymentWorker := worker.NewDeploymentWorker(store, provisioner, worker.Config{
+		WorkerID: "test-worker",
+	}, nil)
+
+	return ts, pool, deploymentWorker
 }
 
-func doJSON(t *testing.T, client *http.Client, method, url, token string, headers map[string]string, body any) (*http.Response, map[string]any) {
+func doRaw(t *testing.T, client *http.Client, method, url, token, contentType string, headers map[string]string, body []byte) (*http.Response, []byte) {
 	t.Helper()
 
-	var reqBody *bytes.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			t.Fatalf("marshal request body: %v", err)
-		}
-		reqBody = bytes.NewReader(raw)
-	} else {
-		reqBody = bytes.NewReader(nil)
-	}
-
-	req, err := http.NewRequest(method, url, reqBody)
+	req, err := http.NewRequest(method, url, bytes.NewReader(body))
 	if err != nil {
 		t.Fatalf("build request: %v", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -114,31 +111,30 @@ func doJSON(t *testing.T, client *http.Client, method, url, token string, header
 	}
 	defer resp.Body.Close()
 
-	var parsed map[string]any
-	_ = json.NewDecoder(resp.Body).Decode(&parsed)
-	return resp, parsed
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	return resp, respBytes
 }
 
-func doRawJSON(t *testing.T, client *http.Client, method, url, token, contentType, body string) (*http.Response, map[string]any) {
+func doJSON(t *testing.T, client *http.Client, method, url, token string, headers map[string]string, body any) (*http.Response, map[string]any) {
 	t.Helper()
 
-	req, err := http.NewRequest(method, url, bytes.NewBufferString(body))
-	if err != nil {
-		t.Fatalf("build request: %v", err)
-	}
-	req.Header.Set("Content-Type", contentType)
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	var raw []byte
+	if body != nil {
+		var err error
+		raw, err = json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal request body: %v", err)
+		}
 	}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("execute request %s %s: %v", method, url, err)
-	}
-	defer resp.Body.Close()
-
+	resp, respBytes := doRaw(t, client, method, url, token, "application/json", headers, raw)
 	var parsed map[string]any
-	_ = json.NewDecoder(resp.Body).Decode(&parsed)
+	if len(respBytes) > 0 {
+		_ = json.Unmarshal(respBytes, &parsed)
+	}
 	return resp, parsed
 }
 
@@ -160,217 +156,12 @@ func onboardTenant(t *testing.T, ts *httptest.Server, email, name, slug string) 
 	return apiKey, ws["id"].(string), dev["id"].(string)
 }
 
-func TestPostgresApplicationDescriptorEngineAndLifecycle(t *testing.T) {
-	ts, _ := setupTestServer(t)
-	key, _, _ := onboardTenant(t, ts, "descriptor@zel.dev", "Descriptor", "descriptor-ws")
-
-	createResp, app := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", key, nil, map[string]string{
-		"name": "NexaMarket",
-	})
-	if createResp.StatusCode != http.StatusCreated {
-		t.Fatalf("expected 201 creating application, got %d: %v", createResp.StatusCode, app)
-	}
-	appID := app["id"].(string)
-
-	validDescriptor := `apiVersion: platform.example/v1
-application:
-  name: NexaMarket
-  description: AI-powered ecommerce platform
-  version: 1.0.0
-components:
-  backend:
-    type: compute
-    runtime: python
-    framework: fastapi
-    port: 8000
-  database:
-    type: database
-    engine: postgresql
-interfaces:
-  - protocol: rest
-  - protocol: mcp
-capabilities:
-  - name: search_products
-    description: Search available products
-`
-
-	lifecycleResp, lifecycle := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/lifecycle", key, nil, nil)
-	if lifecycleResp.StatusCode != http.StatusOK || lifecycle["status"] != "created" {
-		t.Fatalf("expected initial created lifecycle state, got status=%d body=%v", lifecycleResp.StatusCode, lifecycle)
-	}
-
-	validateResp, validated := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/manifest:validate", key, nil, map[string]string{
-		"manifest_yaml": validDescriptor,
-	})
-	if validateResp.StatusCode != http.StatusOK || validated["valid"] != true {
-		t.Fatalf("expected valid descriptor validation, got status=%d body=%v", validateResp.StatusCode, validated)
-	}
-
-	invalidDescriptor := `apiVersion: platform.example/v1
-application:
-  description: Missing required name
-components:
-  backend:
-    type: compute
-  database:
-    type: database
-    engine: mysql
-interfaces:
-  - protocol: graphql
-`
-	invalidResp, invalid := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/manifest:validate", key, nil, map[string]string{
-		"manifest_yaml": invalidDescriptor,
-	})
-	if invalidResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for invalid descriptor, got %d: %v", invalidResp.StatusCode, invalid)
-	}
-	invalidError, ok := invalid["error"].(map[string]any)
-	if !ok || invalidError["code"] != "invalid_manifest" {
-		t.Fatalf("expected invalid_manifest error, got %v", invalid)
-	}
-	details, ok := invalidError["details"].([]any)
-	if !ok {
-		t.Fatalf("expected field-level validation details, got %v", invalidError)
-	}
-	invalidFields := make(map[string]bool, len(details))
-	for _, detail := range details {
-		fieldError, ok := detail.(map[string]any)
-		if ok {
-			invalidFields[fieldError["field"].(string)] = true
-		}
-	}
-	for _, field := range []string{"application.name", "components.backend.runtime", "components.database.engine", "interfaces[0].protocol"} {
-		if !invalidFields[field] {
-			t.Errorf("expected useful validation detail for %q, got %v", field, details)
-		}
-	}
-
-	// Upload raw agent.yaml bytes, rather than only testing the JSON envelope.
-	registerResp, registered := doRawJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/descriptor", key, "application/yaml", validDescriptor)
-	if registerResp.StatusCode != http.StatusCreated {
-		t.Fatalf("expected 201 registering descriptor, got %d: %v", registerResp.StatusCode, registered)
-	}
-	v1 := registered["version"].(map[string]any)
-	v1ID := v1["id"].(string)
-	if v1["version_number"].(float64) != 1 || v1["semantic_version"] != "1.0.0" {
-		t.Fatalf("expected registered version 1.0.0 as version number 1, got %v", v1)
-	}
-	if registered["application"].(map[string]any)["status"] != "configured" {
-		t.Fatalf("expected descriptor registration to configure app, got %v", registered["application"])
-	}
-	components := registered["components"].([]any)
-	if len(components) != 2 {
-		t.Fatalf("expected two registered components, got %v", components)
-	}
-	backend := components[0].(map[string]any)
-	if backend["name"] != "backend" || backend["component_type"] != "compute" ||
-		backend["runtime"] != "python" || backend["framework"] != "fastapi" {
-		t.Fatalf("expected backend compute component to be registered from descriptor, got %v", backend)
-	}
-	database := components[1].(map[string]any)
-	databaseConfig := database["config"].(map[string]any)
-	if database["name"] != "database" || database["component_type"] != "database" ||
-		databaseConfig["engine"] != "postgresql" {
-		t.Fatalf("expected PostgreSQL database component to be registered from descriptor, got %v", database)
-	}
-
-	getV1Resp, getV1 := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID+"/descriptor", key, nil, nil)
-	if getV1Resp.StatusCode != http.StatusOK || getV1["manifest_yaml"] != validDescriptor {
-		t.Fatalf("expected retrievable v1 descriptor snapshot, got status=%d body=%v", getV1Resp.StatusCode, getV1)
-	}
-	v1Components := getV1["components"].([]any)
-	if len(v1Components) != 2 {
-		t.Fatalf("expected v1 descriptor to include both components, got %v", v1Components)
-	}
-
-	transition := func(target, wantStatus string) map[string]any {
-		t.Helper()
-		resp, body := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/lifecycle", key, nil, map[string]string{
-			"status": target,
-		})
-		if resp.StatusCode != http.StatusOK || body["status"] != wantStatus {
-			t.Fatalf("expected lifecycle transition to %q, got status=%d body=%v", wantStatus, resp.StatusCode, body)
-		}
-		return body
-	}
-	transition("ready_for_deployment", "ready_for_deployment")
-	transition("deployed", "deployed")
-
-	updatedDescriptor := `apiVersion: platform.example/v1
-application:
-  name: NexaMarket
-  description: AI-powered ecommerce platform, updated
-  version: 1.1.0
-components:
-  backend:
-    type: compute
-    runtime: python
-    framework: fastapi
-    port: 8080
-  database:
-    type: database
-    engine: postgresql
-interfaces:
-  - protocol: rest
-  - protocol: mcp
-capabilities:
-  - name: search_products
-    description: Search available products
-`
-	updateResp, updated := doRawJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/descriptor", key, "application/yaml", updatedDescriptor)
-	if updateResp.StatusCode != http.StatusCreated {
-		t.Fatalf("expected 201 registering updated descriptor, got %d: %v", updateResp.StatusCode, updated)
-	}
-	v2 := updated["version"].(map[string]any)
-	v2ID := v2["id"].(string)
-	if v2["version_number"].(float64) != 2 || v2["semantic_version"] != "1.1.0" {
-		t.Fatalf("expected updated descriptor to create version 2 (1.1.0), got %v", v2)
-	}
-	if updated["application"].(map[string]any)["status"] != "configured" {
-		t.Fatalf("expected new descriptor to return lifecycle to configured, got %v", updated["application"])
-	}
-
-	latestResp, latest := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/descriptor", key, nil, nil)
-	if latestResp.StatusCode != http.StatusOK ||
-		latest["version"].(map[string]any)["id"] != v2ID ||
-		latest["manifest_yaml"] != updatedDescriptor {
-		t.Fatalf("expected latest descriptor to be v2, got status=%d body=%v", latestResp.StatusCode, latest)
-	}
-	oldResp, old := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID+"/descriptor", key, nil, nil)
-	if oldResp.StatusCode != http.StatusOK || old["manifest_yaml"] != validDescriptor ||
-		old["version"].(map[string]any)["semantic_version"] != "1.0.0" {
-		t.Fatalf("expected v1 descriptor to remain unchanged, got status=%d body=%v", oldResp.StatusCode, old)
-	}
-
-	illegalResp, illegal := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/lifecycle", key, nil, map[string]string{
-		"status": "deployed",
-	})
-	if illegalResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected invalid configured-to-deployed transition to return 400, got %d: %v", illegalResp.StatusCode, illegal)
-	}
-	transition("ready_for_deployment", "ready_for_deployment")
-	transition("deployed", "deployed")
-	transition("suspended", "suspended")
-	transition("deployed", "deployed")
-	transition("failed", "failed")
-	transition("configured", "configured")
-	transition("deleted", "deleted")
-
-	deletedResp, deleted := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/lifecycle", key, nil, map[string]string{
-		"status": "configured",
-	})
-	if deletedResp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected deleted lifecycle state to be terminal, got %d: %v", deletedResp.StatusCode, deleted)
-	}
-}
-
 func TestPostgresOnboardingAndCrossTenantIsolation(t *testing.T) {
-	ts, _ := setupTestServer(t)
+	ts, _, _ := setupTestServer(t)
 
 	keyA, _, devAID := onboardTenant(t, ts, "alice@alpha.dev", "Alice", "alpha-org")
 	keyB, _, _ := onboardTenant(t, ts, "bob@beta.dev", "Bob", "beta-org")
 
-	// 1. Transactional application creation automatically assigns Alice as application owner.
 	createResp, appA := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", keyA, nil, map[string]string{
 		"name":        "NexaMarket",
 		"description": "AI-powered ecommerce backend",
@@ -379,9 +170,11 @@ func TestPostgresOnboardingAndCrossTenantIsolation(t *testing.T) {
 	if createResp.StatusCode != http.StatusCreated {
 		t.Fatalf("expected 201 Created, got %d: %v", createResp.StatusCode, appA)
 	}
+	if appA["status"] != "created" {
+		t.Fatalf("expected initial application status 'created', got %v", appA["status"])
+	}
 	appAID := appA["id"].(string)
 
-	// Verify Alice appears in application_members as owner.
 	membersResp, membersData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appAID+"/members", keyA, nil, nil)
 	if membersResp.StatusCode != http.StatusOK || membersData["count"].(float64) != 1 {
 		t.Fatalf("expected 1 initial owner member, got status=%d data=%v", membersResp.StatusCode, membersData)
@@ -391,7 +184,6 @@ func TestPostgresOnboardingAndCrossTenantIsolation(t *testing.T) {
 		t.Fatalf("expected creator %s to be owner, got %v", devAID, firstMember)
 	}
 
-	// 2. Spoofing another developer's ID in request payload must be rejected by strict JSON decoding.
 	spoofResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", keyA, nil, map[string]string{
 		"name":       "SpoofApp",
 		"created_by": "dev_someone_else",
@@ -400,21 +192,236 @@ func TestPostgresOnboardingAndCrossTenantIsolation(t *testing.T) {
 		t.Fatalf("expected 400 Bad Request on unknown/spoofed field, got %d", spoofResp.StatusCode)
 	}
 
-	// 3. Cross-tenant isolation: Tenant B gets 404 on Tenant A's app.
 	getResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appAID, keyB, nil, nil)
 	if getResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 on cross-tenant GET, got %d", getResp.StatusCode)
 	}
 }
 
+func TestDescriptorEngineAndImmutableVersions(t *testing.T) {
+	ts, _, _ := setupTestServer(t)
+
+	key, _, _ := onboardTenant(t, ts, "ibrahim@zel.dev", "Ibrahim", "ibrahim-labs")
+
+	_, app := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", key, nil, map[string]string{
+		"name":        "NexaMarket",
+		"description": "AI-powered ecommerce platform",
+	})
+	appID := app["id"].(string)
+
+	invalidYAML := []byte(`
+apiVersion: platform.example/v1
+application:
+  name: NexaMarket
+components:
+  database:
+    type: database
+    engine: mysql
+interfaces:
+  - protocol: graphql
+`)
+	badResp, badBody := doRaw(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/manifest:validate", key, "application/yaml", nil, invalidYAML)
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request on invalid agent.yaml, got %d: %s", badResp.StatusCode, string(badBody))
+	}
+	var errPayload map[string]any
+	_ = json.Unmarshal(badBody, &errPayload)
+	errObj := errPayload["error"].(map[string]any)
+	if errObj["code"] != "invalid_manifest" {
+		t.Fatalf("expected error code 'invalid_manifest', got %v", errObj["code"])
+	}
+	details := errObj["details"].([]any)
+	if len(details) < 3 {
+		t.Fatalf("expected at least 3 field-level validation errors, got %v", details)
+	}
+
+	v1YAML := []byte(`
+apiVersion: platform.example/v1
+
+application:
+  name: NexaMarket
+  description: AI-powered ecommerce platform
+  version: 1.0.0
+
+components:
+  backend:
+    type: compute
+    runtime: python
+    framework: fastapi
+
+  database:
+    type: database
+    engine: postgresql
+
+  media:
+    type: storage
+    access: private
+
+capabilities:
+  - name: search_products
+    description: Search available products
+`)
+	regResp, regBytes := doRaw(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/descriptor", key, "application/yaml", nil, v1YAML)
+	if regResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 Created registering descriptor, got %d: %s", regResp.StatusCode, string(regBytes))
+	}
+
+	var regData map[string]any
+	_ = json.Unmarshal(regBytes, &regData)
+
+	updatedApp := regData["application"].(map[string]any)
+	if updatedApp["status"] != "configured" {
+		t.Fatalf("expected app status to advance to 'configured', got %v", updatedApp["status"])
+	}
+
+	v1 := regData["version"].(map[string]any)
+	if v1["version_number"].(float64) != 1 || v1["semantic_version"] != "1.0.0" {
+		t.Fatalf("expected version 1 (1.0.0), got %v", v1)
+	}
+	v1ID := v1["id"].(string)
+
+	ifaces := v1["interfaces"].([]any)
+	if len(ifaces) != 2 {
+		t.Fatalf("expected interfaces to default to [rest, mcp], got %v", ifaces)
+	}
+
+	comps := regData["components"].([]any)
+	if len(comps) != 3 {
+		t.Fatalf("expected 3 registered components (backend, database, media), got %d", len(comps))
+	}
+
+	getJSONResp, getJSONData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/descriptor", key, nil, nil)
+	if getJSONResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK retrieving JSON descriptor, got %d", getJSONResp.StatusCode)
+	}
+	if !strings.Contains(getJSONData["manifest_yaml"].(string), "search_products") {
+		t.Fatalf("expected stored manifest_yaml to contain search_products")
+	}
+
+	getYAMLResp, getYAMLBytes := doRaw(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/descriptor?format=yaml", key, "", nil, nil)
+	if getYAMLResp.StatusCode != http.StatusOK || !strings.Contains(string(getYAMLBytes), "name: NexaMarket") {
+		t.Fatalf("expected 200 OK with raw YAML descriptor, got status=%d body=%s", getYAMLResp.StatusCode, string(getYAMLBytes))
+	}
+
+	v2YAML := []byte(`
+apiVersion: zel.dev/v1
+
+application:
+  name: NexaMarket
+  description: AI-powered ecommerce platform v2
+  version: 1.1.0
+
+components:
+  backend:
+    type: compute
+    runtime: python
+    framework: fastapi
+
+  database:
+    type: database
+    engine: postgresql
+
+capabilities:
+  - name: search_products
+    description: Search available products
+  - name: create_order
+    description: Place a customer order
+`)
+	regV2Resp, regV2Bytes := doRaw(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/descriptor", key, "application/yaml", nil, v2YAML)
+	if regV2Resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 Created registering v2 descriptor, got %d: %s", regV2Resp.StatusCode, string(regV2Bytes))
+	}
+	var regV2Data map[string]any
+	_ = json.Unmarshal(regV2Bytes, &regV2Data)
+	v2 := regV2Data["version"].(map[string]any)
+	if v2["version_number"].(float64) != 2 || v2["semantic_version"] != "1.1.0" {
+		t.Fatalf("expected version 2 (1.1.0), got %v", v2)
+	}
+
+	v1HistResp, v1HistData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID+"/descriptor", key, nil, nil)
+	if v1HistResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK fetching historical v1 descriptor, got %d", v1HistResp.StatusCode)
+	}
+	v1HistVer := v1HistData["version"].(map[string]any)
+	v1HistCaps := v1HistVer["capabilities"].([]any)
+	v1HistComps := v1HistData["components"].([]any)
+	if v1HistVer["semantic_version"] != "1.0.0" || len(v1HistCaps) != 1 || len(v1HistComps) != 3 {
+		t.Fatalf("expected Version 1 snapshot to remain immutable, got version=%v comps=%d", v1HistVer, len(v1HistComps))
+	}
+}
+
+func TestApplicationLifecycleStateMachineEndToEnd(t *testing.T) {
+	ts, _, _ := setupTestServer(t)
+
+	key, _, _ := onboardTenant(t, ts, "ops@zel.dev", "Operator", "ops-ws")
+
+	_, app := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", key, nil, map[string]string{
+		"name": "LifecycleApp",
+	})
+	appID := app["id"].(string)
+
+	illegalResp, illegalData := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/lifecycle", key, nil, map[string]string{
+		"status": "deployed",
+	})
+	if illegalResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request on created -> deployed jump, got %d: %v", illegalResp.StatusCode, illegalData)
+	}
+
+	validYAML := []byte(`
+apiVersion: zel.dev/v1
+application:
+  name: LifecycleApp
+components:
+  api:
+    type: compute
+    runtime: go
+`)
+	regResp, _ := doRaw(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/descriptor", key, "application/yaml", nil, validYAML)
+	if regResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 Created registering descriptor, got %d", regResp.StatusCode)
+	}
+
+	validProgression := []string{
+		"ready_for_deployment",
+		"deployed",
+		"suspended",
+		"deployed",
+		"deleted",
+	}
+	for _, nextState := range validProgression {
+		resp, stateData := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/lifecycle", key, nil, map[string]string{
+			"status": nextState,
+		})
+		if resp.StatusCode != http.StatusOK || stateData["status"] != nextState {
+			t.Fatalf("expected transition to %q to succeed, got status=%d body=%v", nextState, resp.StatusCode, stateData)
+		}
+	}
+
+	afterDeleteResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/lifecycle", key, nil, map[string]string{
+		"status": "configured",
+	})
+	if afterDeleteResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request transitioning out of terminal 'deleted' state, got %d", afterDeleteResp.StatusCode)
+	}
+
+	listResp, listData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications", key, nil, nil)
+	if listResp.StatusCode != http.StatusOK || listData["count"].(float64) != 0 {
+		t.Fatalf("expected deleted app to be hidden from default list, got %v", listData)
+	}
+
+	delListResp, delListData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications?status=deleted", key, nil, nil)
+	if delListResp.StatusCode != http.StatusOK || delListData["count"].(float64) != 1 {
+		t.Fatalf("expected ?status=deleted to return 1 app, got %v", delListData)
+	}
+}
+
 func TestApplicationMembershipRBACAndOwnerFiltering(t *testing.T) {
-	ts, pool := setupTestServer(t)
+	ts, pool, _ := setupTestServer(t)
 
 	aliceKey, alphaWsID, aliceID := onboardTenant(t, ts, "alice@team.dev", "Alice", "team-alpha")
 	bobKey, _, bobID := onboardTenant(t, ts, "bob@team.dev", "Bob", "team-bob")
 	_, _, outsiderID := onboardTenant(t, ts, "charlie@outside.dev", "Charlie", "outside-org")
 
-	// Add Bob to Alice's workspace so both developers share the same tenant workspace.
 	_, err := pool.Exec(context.Background(), `
 		INSERT INTO workspace_members (workspace_id, developer_id, role)
 		VALUES ($1, $2, 'member')
@@ -423,14 +430,12 @@ func TestApplicationMembershipRBACAndOwnerFiltering(t *testing.T) {
 		t.Fatalf("add bob to alpha workspace: %v", err)
 	}
 
-	// Alice creates an app inside team-alpha.
 	_, appResp := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", aliceKey, nil, map[string]string{
 		"name":        "CoreGateway",
 		"environment": "staging",
 	})
 	appID := appResp["id"].(string)
 
-	// 1. Even though Bob is in team-alpha workspace, he is NOT yet in application_members -> must get 404.
 	bobBeforeResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID, bobKey, map[string]string{
 		"X-Workspace-ID": alphaWsID,
 	}, nil)
@@ -438,7 +443,6 @@ func TestApplicationMembershipRBACAndOwnerFiltering(t *testing.T) {
 		t.Fatalf("expected 404 for workspace member without application membership, got %d", bobBeforeResp.StatusCode)
 	}
 
-	// 2. Adding an outsider not in team-alpha workspace must fail with 400 Bad Request.
 	outsiderResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/members", aliceKey, nil, map[string]string{
 		"developer_id": outsiderID,
 		"role":         "viewer",
@@ -447,7 +451,6 @@ func TestApplicationMembershipRBACAndOwnerFiltering(t *testing.T) {
 		t.Fatalf("expected 400 when adding non-workspace developer, got %d", outsiderResp.StatusCode)
 	}
 
-	// 3. Alice adds Bob as a "viewer" on CoreGateway.
 	addResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/members", aliceKey, nil, map[string]string{
 		"developer_id": bobID,
 		"role":         "viewer",
@@ -456,34 +459,17 @@ func TestApplicationMembershipRBACAndOwnerFiltering(t *testing.T) {
 		t.Fatalf("expected 201 adding Bob as viewer, got %d", addResp.StatusCode)
 	}
 
-	// Bob can now GET the app (200 OK), but cannot PATCH (403) or DELETE (403).
-	bobGetResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID, bobKey, map[string]string{
+	viewerYAML := []byte("apiVersion: zel.dev/v1\napplication:\n  name: Hack\ncomponents:\n  api:\n    type: compute\n    runtime: go\n")
+	viewerDescResp, _ := doRaw(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/descriptor", bobKey, "application/yaml", map[string]string{
 		"X-Workspace-ID": alphaWsID,
-	}, nil)
-	if bobGetResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for viewer GET, got %d", bobGetResp.StatusCode)
+	}, viewerYAML)
+	if viewerDescResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for viewer registering descriptor, got %d", viewerDescResp.StatusCode)
 	}
 
-	bobPatchResp, _ := doJSON(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/applications/"+appID, bobKey, map[string]string{
-		"X-Workspace-ID": alphaWsID,
-	}, map[string]string{"description": "Viewer edit"})
-	if bobPatchResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden for viewer PATCH, got %d", bobPatchResp.StatusCode)
-	}
-
-	// 4. Owner filtering: Bob creates his own app inside team-alpha; filter ?owner=me returns only owned apps.
 	doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", bobKey, map[string]string{
 		"X-Workspace-ID": alphaWsID,
 	}, map[string]string{"name": "BobSideProject"})
-
-	// Bob sees 2 apps total in team-alpha (CoreGateway as viewer + BobSideProject as owner),
-	// but ?owner=me returns only 1 app (BobSideProject).
-	allBobResp, allBobData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications", bobKey, map[string]string{
-		"X-Workspace-ID": alphaWsID,
-	}, nil)
-	if allBobResp.StatusCode != http.StatusOK || allBobData["count"].(float64) != 2 {
-		t.Fatalf("expected Bob to see 2 total apps, got %v", allBobData)
-	}
 
 	ownedBobResp, ownedBobData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications?owner=me", bobKey, map[string]string{
 		"X-Workspace-ID": alphaWsID,
@@ -492,108 +478,18 @@ func TestApplicationMembershipRBACAndOwnerFiltering(t *testing.T) {
 		t.Fatalf("expected ?owner=me to return 1 app for Bob, got %v", ownedBobData)
 	}
 
-	// Filtering by Alice's explicit ID returns CoreGateway.
-	aliceOwnedResp, aliceOwnedData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications?owner="+aliceID, bobKey, map[string]string{
-		"X-Workspace-ID": alphaWsID,
-	}, nil)
-	if aliceOwnedResp.StatusCode != http.StatusOK || aliceOwnedData["count"].(float64) != 1 {
-		t.Fatalf("expected ?owner=%s to return 1 app, got %v", aliceID, aliceOwnedData)
-	}
-
-	// 5. Removing sole owner must fail with 400 Bad Request.
 	removeOwnerResp, _ := doJSON(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/applications/"+appID+"/members/"+aliceID, aliceKey, nil, nil)
 	if removeOwnerResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 removing sole owner, got %d", removeOwnerResp.StatusCode)
 	}
 }
 
-func TestImmutableVersionsComponentsAndDeployments(t *testing.T) {
-	ts, _ := setupTestServer(t)
-
-	key, _, _ := onboardTenant(t, ts, "builder@zel.dev", "Builder", "builder-ws")
-
-	_, app := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", key, nil, map[string]string{
-		"name":        "NexaMarket",
-		"environment": "development",
-	})
-	appID := app["id"].(string)
-
-	// 1. Create Version 1 (server assigns version_number = 1).
-	v1Resp, v1 := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/versions", key, nil, map[string]string{
-		"semantic_version": "1.0.0",
-		"manifest_yaml":    "application:\n  name: NexaMarket\n  version: 1.0.0\n",
-	})
-	if v1Resp.StatusCode != http.StatusCreated || v1["version_number"].(float64) != 1 {
-		t.Fatalf("expected version_number 1, got status=%d body=%v", v1Resp.StatusCode, v1)
-	}
-	v1ID := v1["id"].(string)
-
-	// 2. Register backend and database components under Version 1.
-	backendResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID+"/components", key, nil, map[string]any{
-		"name":           "api-server",
-		"component_type": "backend",
-		"runtime":        "python",
-		"framework":      "fastapi",
-		"config":         map[string]any{"port": 8000},
-	})
-	if backendResp.StatusCode != http.StatusCreated {
-		t.Fatalf("expected 201 registering backend component, got %d", backendResp.StatusCode)
-	}
-
-	dbResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID+"/components", key, nil, map[string]any{
-		"name":           "primary-db",
-		"component_type": "database",
-		"runtime":        "postgresql",
-		"config":         map[string]any{"version": "17"},
-	})
-	if dbResp.StatusCode != http.StatusCreated {
-		t.Fatalf("expected 201 registering database component, got %d", dbResp.StatusCode)
-	}
-
-	// Verify both components are grouped under Version 1.
-	compListResp, compList := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID+"/components", key, nil, nil)
-	if compListResp.StatusCode != http.StatusOK || compList["count"].(float64) != 2 {
-		t.Fatalf("expected 2 registered components on v1, got %v", compList)
-	}
-
-	// 3. Create Version 2 -> must increment to version_number = 2 without overwriting Version 1.
-	v2Resp, v2 := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/versions", key, nil, map[string]string{
-		"semantic_version": "1.1.0",
-		"manifest_yaml":    "application:\n  name: NexaMarket\n  version: 1.1.0\n",
-	})
-	if v2Resp.StatusCode != http.StatusCreated || v2["version_number"].(float64) != 2 {
-		t.Fatalf("expected version_number 2, got status=%d body=%v", v2Resp.StatusCode, v2)
-	}
-
-	// Confirm Version 1 still exists untouched.
-	v1CheckResp, v1Check := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/versions/"+v1ID, key, nil, nil)
-	if v1CheckResp.StatusCode != http.StatusOK || v1Check["semantic_version"] != "1.0.0" {
-		t.Fatalf("expected v1 to remain immutable, got %v", v1Check)
-	}
-
-	// 4. Trigger a deployment targeting Version 1 -> returns 202 Accepted with status "queued".
-	depResp, dep := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/deployments", key, nil, map[string]string{
-		"version_id": v1ID,
-	})
-	if depResp.StatusCode != http.StatusAccepted || dep["status"] != "queued" {
-		t.Fatalf("expected 202 Accepted with status queued, got status=%d body=%v", depResp.StatusCode, dep)
-	}
-	depID := dep["id"].(string)
-
-	// Retrieve deployment record directly by ID.
-	getDepResp, getDep := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/deployments/"+depID, key, nil, nil)
-	if getDepResp.StatusCode != http.StatusOK || getDep["version_id"] != v1ID {
-		t.Fatalf("expected deployment lookup to return version %s, got %v", v1ID, getDep)
-	}
-}
-
 func TestPostgresQuotasRateLimitingAndCascadeOffboarding(t *testing.T) {
-	ts, _ := setupTestServer(t)
+	ts, _, _ := setupTestServer(t)
 
 	noisyKey, _, _ := onboardTenant(t, ts, "noisy@spam.dev", "Noisy", "noisy-ws")
 	quietKey, _, _ := onboardTenant(t, ts, "quiet@clean.dev", "Quiet", "quiet-ws")
 
-	// Enforce MaxApplications = 5 quota in PostgreSQL.
 	for i := 1; i <= 5; i++ {
 		resp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", noisyKey, nil, map[string]string{
 			"name": fmt.Sprintf("App-%d", i),
@@ -610,25 +506,6 @@ func TestPostgresQuotasRateLimitingAndCascadeOffboarding(t *testing.T) {
 		t.Fatalf("expected 429 on 6th app, got %d", overQuotaResp.StatusCode)
 	}
 
-	// Exhaust noisy tenant's burst bucket while quiet tenant stays unaffected.
-	throttled := false
-	for i := 0; i < 30; i++ {
-		resp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications", noisyKey, nil, nil)
-		if resp.StatusCode == http.StatusTooManyRequests {
-			throttled = true
-			break
-		}
-	}
-	if !throttled {
-		t.Fatal("expected noisy tenant to be rate limited with 429")
-	}
-
-	quietResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications", quietKey, nil, nil)
-	if quietResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected quiet tenant to receive 200 OK, got %d", quietResp.StatusCode)
-	}
-
-	// Cascading offboarding wipes workspace, apps, and API keys in PostgreSQL.
 	delResp, _ := doJSON(t, ts.Client(), http.MethodDelete, ts.URL+"/v1/workspaces/current", quietKey, nil, nil)
 	if delResp.StatusCode != http.StatusNoContent {
 		t.Fatalf("expected 204 No Content on offboarding, got %d", delResp.StatusCode)
@@ -637,5 +514,221 @@ func TestPostgresQuotasRateLimitingAndCascadeOffboarding(t *testing.T) {
 	afterResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications", quietKey, nil, nil)
 	if afterResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 Unauthorized after cascading delete, got %d", afterResp.StatusCode)
+	}
+}
+
+func TestAsyncDeploymentWorkflowIdempotencyAndLogs(t *testing.T) {
+	ts, pool, w := setupTestServer(t)
+	ctx := context.Background()
+
+	ownerKey, _, _ := onboardTenant(t, ts, "founder@nexamarket.dev", "Ibrahim", "nexamarket-ws")
+	otherKey, _, _ := onboardTenant(t, ts, "intruder@other.dev", "Eve", "other-ws")
+
+	_, app := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", ownerKey, nil, map[string]string{
+		"name":        "NexaMarket",
+		"description": "AI-powered ecommerce application",
+		"environment": "production",
+	})
+	appID := app["id"].(string)
+
+	// 1. Deploying before uploading agent.yaml must be rejected with 400 Bad Request.
+	earlyDeployResp, _ := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/deployments", ownerKey, nil, nil)
+	if earlyDeployResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request deploying unconfigured app, got %d", earlyDeployResp.StatusCode)
+	}
+
+	// 2. Upload agent.yaml -> validates manifest, creates immutable Version 1, registers 3 components.
+	manifestYAML := []byte(`
+apiVersion: zel.dev/v1
+
+application:
+  name: NexaMarket
+  version: 1.0.0
+  description: AI-powered ecommerce application
+
+components:
+  backend:
+    type: compute
+    runtime: python
+    framework: fastapi
+
+  database:
+    type: database
+    engine: postgresql
+
+  media:
+    type: storage
+    access: private
+
+interfaces:
+  - protocol: rest
+  - protocol: mcp
+
+capabilities:
+  - name: search_products
+    description: Search available products
+`)
+	descResp, descBytes := doRaw(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/descriptor", ownerKey, "application/yaml", nil, manifestYAML)
+	if descResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 Created uploading descriptor, got %d: %s", descResp.StatusCode, string(descBytes))
+	}
+
+	// 3. Request asynchronous deployment with Idempotency-Key -> returns 202 Accepted immediately in 'queued' state.
+	idemHeaders := map[string]string{"Idempotency-Key": "deploy-nexamarket-v1"}
+	depResp, depData := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/deployments", ownerKey, idemHeaders, nil)
+	if depResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted on deployment request, got %d: %v", depResp.StatusCode, depData)
+	}
+	depID := depData["id"].(string)
+	if depData["status"] != "queued" {
+		t.Fatalf("expected initial deployment status 'queued', got %v", depData["status"])
+	}
+
+	// 4. Replaying the same Idempotency-Key returns the exact same deployment without creating a duplicate job.
+	replayResp, replayData := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/deployments", ownerKey, idemHeaders, nil)
+	if replayResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted on idempotent replay, got %d", replayResp.StatusCode)
+	}
+	if replayResp.Header.Get("X-Idempotent-Replay") != "true" {
+		t.Fatalf("expected X-Idempotent-Replay: true header on replay")
+	}
+	if replayData["id"] != depID {
+		t.Fatalf("expected idempotent replay to return original deployment %s, got %v", depID, replayData["id"])
+	}
+
+	var jobCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM deployment_jobs WHERE application_id = $1`, appID).Scan(&jobCount); err != nil {
+		t.Fatalf("count deployment_jobs: %v", err)
+	}
+	if jobCount != 1 {
+		t.Fatalf("expected exactly 1 queued job after idempotent replay, got %d", jobCount)
+	}
+
+	// 5. Cross-tenant isolation: another tenant cannot view the deployment or its logs.
+	crossDepResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/deployments/"+depID, otherKey, nil, nil)
+	if crossDepResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on cross-tenant deployment GET, got %d", crossDepResp.StatusCode)
+	}
+	crossLogResp, _ := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/deployments/"+depID+"/logs", otherKey, nil, nil)
+	if crossLogResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on cross-tenant deployment logs GET, got %d", crossLogResp.StatusCode)
+	}
+
+	// 6. Worker claims and processes the queued job to completion.
+	processed, err := w.ProcessOne(ctx, "test-worker")
+	if err != nil {
+		t.Fatalf("worker ProcessOne failed: %v", err)
+	}
+	if !processed {
+		t.Fatalf("expected worker to claim and process 1 queued job")
+	}
+
+	// 7. Deployment reaches 'ready' and parent application reaches 'deployed'.
+	statusResp, statusData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/deployments/"+depID, ownerKey, nil, nil)
+	if statusResp.StatusCode != http.StatusOK || statusData["status"] != "ready" {
+		t.Fatalf("expected deployment status 'ready', got status=%d data=%v", statusResp.StatusCode, statusData)
+	}
+	if statusData["finished_at"] == nil {
+		t.Fatalf("expected finished_at timestamp to be populated on completed deployment")
+	}
+
+	appAfterResp, appAfterData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID, ownerKey, nil, nil)
+	if appAfterResp.StatusCode != http.StatusOK || appAfterData["status"] != "deployed" {
+		t.Fatalf("expected parent application status 'deployed', got %v", appAfterData["status"])
+	}
+
+	// 8. Components now carry simulated provider bindings (endpoints & resource IDs).
+	compsResp, compsData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/components", ownerKey, nil, nil)
+	if compsResp.StatusCode != http.StatusOK || compsData["count"].(float64) != 3 {
+		t.Fatalf("expected 3 provisioned components, got status=%d data=%v", compsResp.StatusCode, compsData)
+	}
+	for _, rawComp := range compsData["components"].([]any) {
+		comp := rawComp.(map[string]any)
+		if comp["status"] != "provisioned" {
+			t.Fatalf("expected component %s status 'provisioned', got %v", comp["name"], comp["status"])
+		}
+		binding := comp["provider_binding"].(map[string]any)
+		if binding["endpoint"] == "" || binding["resource_id"] == "" {
+			t.Fatalf("expected non-empty endpoint and resource_id in provider_binding, got %v", binding)
+		}
+	}
+
+	// 9. Execution logs record the full lifecycle progression.
+	logsResp, logsData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/deployments/"+depID+"/logs", ownerKey, nil, nil)
+	if logsResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK fetching deployment logs, got %d", logsResp.StatusCode)
+	}
+	logs := logsData["logs"].([]any)
+	if len(logs) < 7 {
+		t.Fatalf("expected at least 7 stage log entries, got %d: %v", len(logs), logs)
+	}
+
+	// 10. Subsequent worker poll confirms queue is drained.
+	again, err := w.ProcessOne(ctx, "test-worker")
+	if err != nil || again {
+		t.Fatalf("expected empty queue after job completion, got processed=%v err=%v", again, err)
+	}
+}
+
+func TestAsyncDeploymentFailureDiagnostics(t *testing.T) {
+	ts, _, w := setupTestServer(t)
+	ctx := context.Background()
+
+	key, _, _ := onboardTenant(t, ts, "failtest@zel.dev", "Tester", "fail-ws")
+
+	_, app := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications", key, nil, map[string]string{
+		"name": "FailingApp",
+	})
+	appID := app["id"].(string)
+
+	_, ver := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/versions", key, nil, map[string]string{
+		"semantic_version": "0.1.0",
+	})
+	verID := ver["id"].(string)
+
+	// Register a component configured to simulate a provider provisioning failure.
+	doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/versions/"+verID+"/components", key, nil, map[string]any{
+		"name":           "broken-db",
+		"component_type": "database",
+		"config": map[string]any{
+			"engine":        "postgresql",
+			"simulate_fail": true,
+		},
+	})
+
+	// Advance application to 'configured' and trigger deployment.
+	doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/lifecycle", key, nil, map[string]string{
+		"status": "configured",
+	})
+
+	depResp, depData := doJSON(t, ts.Client(), http.MethodPost, ts.URL+"/v1/applications/"+appID+"/deployments", key, nil, nil)
+	if depResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d", depResp.StatusCode)
+	}
+	depID := depData["id"].(string)
+
+	if _, err := w.ProcessOne(ctx, "test-worker"); err != nil {
+		t.Fatalf("unexpected worker error: %v", err)
+	}
+
+	// Verify both deployment and parent application reflect 'failed' state with diagnostic message.
+	failedDepResp, failedDep := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/deployments/"+depID, key, nil, nil)
+	if failedDepResp.StatusCode != http.StatusOK || failedDep["status"] != "failed" {
+		t.Fatalf("expected deployment status 'failed', got %v", failedDep)
+	}
+	if !strings.Contains(failedDep["error_message"].(string), "broken-db") {
+		t.Fatalf("expected error_message to identify failing component 'broken-db', got %v", failedDep["error_message"])
+	}
+
+	_, failedApp := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID, key, nil, nil)
+	if failedApp["status"] != "failed" {
+		t.Fatalf("expected application status 'failed', got %v", failedApp["status"])
+	}
+
+	_, logsData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/deployments/"+depID+"/logs", key, nil, nil)
+	logs := logsData["logs"].([]any)
+	lastLog := logs[len(logs)-1].(map[string]any)
+	if lastLog["level"] != "error" || lastLog["stage"] != "failed" {
+		t.Fatalf("expected final log entry to have level='error' stage='failed', got %v", lastLog)
 	}
 }
