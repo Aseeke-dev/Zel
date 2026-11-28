@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"zel/internal/github"
 	"zel/pkg/manifest"
 )
 
@@ -659,13 +660,7 @@ func (s *Service) ListLatestComponents(ctx context.Context, workspaceID, develop
 	return s.repo.ListLatestApplicationComponents(ctx, workspaceID, developerID, appID)
 }
 
-// --- Deployments ---
-
-type CreateDeploymentInput struct {
-	VersionID      string `json:"version_id"`
-	Environment    string `json:"environment"`
-	IdempotencyKey string `json:"-"`
-}
+// --- Deployments & GitHub Webhook Triggers ---
 
 func (s *Service) CreateDeployment(ctx context.Context, workspaceID, developerID, appID string, in CreateDeploymentInput) (Deployment, bool, error) {
 	verID := strings.TrimSpace(in.VersionID)
@@ -674,22 +669,129 @@ func (s *Service) CreateDeployment(ctx context.Context, workspaceID, developerID
 		return Deployment{}, false, fmt.Errorf("%w: environment must be development, staging, or production", ErrInvalidInput)
 	}
 
+	triggerSource := strings.TrimSpace(in.TriggerSource)
+	if triggerSource == "" {
+		triggerSource = "manual"
+	}
+
 	depID, err := NewID("dep")
 	if err != nil {
 		return Deployment{}, false, err
 	}
 
+	startedAt := time.Now().UTC()
 	dep := Deployment{
 		ID:             depID,
 		ApplicationID:  appID,
 		VersionID:      verID,
 		Environment:    env,
+		CommitSHA:      strings.TrimSpace(in.CommitSHA),
+		TriggerSource:  triggerSource,
 		IdempotencyKey: strings.TrimSpace(in.IdempotencyKey),
 		Status:         DeploymentQueued,
 		TriggeredBy:    developerID,
-		StartedAt:      time.Now().UTC(),
+		StartedAt:      &startedAt,
 	}
 	return s.repo.CreateDeploymentWithJob(ctx, workspaceID, developerID, dep)
+}
+
+// TriggerGitHubDeployment implements github.DeploymentTrigger so validated webhook push events
+// automatically enqueue asynchronous deployments in the control-plane job queue.
+func (s *Service) TriggerGitHubDeployment(
+	ctx context.Context,
+	req github.DeploymentTriggerRequest,
+) (github.TriggeredDeployment, error) {
+	app, err := s.repo.GetApplicationByWorkspace(ctx, req.WorkspaceID, req.ApplicationID)
+	if err != nil {
+		return github.TriggeredDeployment{}, err
+	}
+
+	// Ensure an immutable version exists; if the developer connected GitHub before uploading
+	// an agent.yaml descriptor, create an initial repository-backed version snapshot automatically.
+	latestVer, verErr := s.repo.GetLatestApplicationVersion(ctx, req.WorkspaceID, app.CreatedBy, req.ApplicationID)
+	if verErr != nil {
+		if !errors.Is(verErr, ErrNotFound) {
+			return github.TriggeredDeployment{}, verErr
+		}
+
+		verID, idErr := NewID("ver")
+		if idErr != nil {
+			return github.TriggeredDeployment{}, idErr
+		}
+		compID, idErr := NewID("comp")
+		if idErr != nil {
+			return github.TriggeredDeployment{}, idErr
+		}
+
+		now := time.Now().UTC()
+		createdVer, _, createVerErr := s.repo.RegisterDescriptor(
+			ctx,
+			req.WorkspaceID,
+			app.CreatedBy,
+			ApplicationVersion{
+				ID:              verID,
+				ApplicationID:   req.ApplicationID,
+				SemanticVersion: "0.1.0",
+				SchemaVersion:   manifest.APIVersionZelV1,
+				ManifestYAML:    fmt.Sprintf("# Auto-configured from GitHub push (%s @ %s)\n", req.Branch, req.CommitSHA),
+				Interfaces:      []manifest.InterfaceSpec{{Protocol: "rest"}, {Protocol: "mcp"}},
+				Capabilities:    []manifest.CapabilitySpec{},
+				CreatedBy:       app.CreatedBy,
+				CreatedAt:       now,
+			},
+			[]ApplicationComponent{
+				{
+					ID:              compID,
+					ApplicationID:   req.ApplicationID,
+					VersionID:       verID,
+					Name:            "app",
+					ComponentType:   ComponentCompute,
+					Runtime:         "auto",
+					Config:          map[string]any{},
+					ProviderBinding: map[string]any{},
+					Status:          "configured",
+					CreatedAt:       now,
+				},
+			},
+		)
+		if createVerErr != nil {
+			return github.TriggeredDeployment{}, createVerErr
+		}
+		latestVer = createdVer
+	}
+
+	depID, err := NewID("dep")
+	if err != nil {
+		return github.TriggeredDeployment{}, err
+	}
+
+	startedAt := time.Now().UTC()
+	dep, _, err := s.repo.CreateDeploymentWithJob(
+		ctx,
+		req.WorkspaceID,
+		app.CreatedBy,
+		Deployment{
+			ID:             depID,
+			ApplicationID:  req.ApplicationID,
+			VersionID:      latestVer.ID,
+			Environment:    app.Environment,
+			CommitSHA:      strings.TrimSpace(req.CommitSHA),
+			TriggerSource:  "github_webhook",
+			IdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
+			Status:         DeploymentQueued,
+			TriggeredBy:    app.CreatedBy,
+			StartedAt:      &startedAt,
+		},
+	)
+	if err != nil {
+		return github.TriggeredDeployment{}, err
+	}
+
+	return github.TriggeredDeployment{
+		ApplicationID: dep.ApplicationID,
+		DeploymentID:  dep.ID,
+		Status:        string(dep.Status),
+	}, nil
 }
 
 func (s *Service) GetDeployment(ctx context.Context, workspaceID, developerID, deploymentID string) (Deployment, error) {

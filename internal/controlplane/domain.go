@@ -186,14 +186,19 @@ type ApplicationComponent struct {
 type Deployment struct {
 	ID             string           `json:"id"`
 	ApplicationID  string           `json:"application_id"`
+	WorkspaceID    string           `json:"workspace_id"`
 	VersionID      string           `json:"version_id"`
-	Environment    string           `json:"environment"`
-	IdempotencyKey string           `json:"idempotency_key,omitempty"`
-	Status         DeploymentStatus `json:"status"`
-	ErrorMessage   string           `json:"error_message,omitempty"`
 	TriggeredBy    string           `json:"triggered_by"`
-	StartedAt      time.Time        `json:"started_at"`
+	Environment    string           `json:"environment"`
+	Status         DeploymentStatus `json:"status"`
+	CommitSHA      string           `json:"commit_sha,omitempty"`
+	TriggerSource  string           `json:"trigger_source"`
+	IdempotencyKey string           `json:"-"`
+	ErrorMessage   string           `json:"error_message,omitempty"`
+	StartedAt      *time.Time       `json:"started_at,omitempty"`
 	FinishedAt     *time.Time       `json:"finished_at,omitempty"`
+	CreatedAt      time.Time        `json:"created_at"`
+	UpdatedAt      time.Time        `json:"updated_at"`
 }
 
 // ApplicationFilter defines optional query parameters for listing tenant applications.
@@ -239,4 +244,12 @@ type DeploymentLog struct {
 	Stage         string    `json:"stage"`
 	Message       string    `json:"message"`
 	CreatedAt     time.Time `json:"created_at"`
+}
+
+type CreateDeploymentInput struct {
+	VersionID      string `json:"version_id"`
+	Environment    string `json:"environment"`
+	CommitSHA      string `json:"commit_sha,omitempty"`
+	TriggerSource  string `json:"-"`
+	IdempotencyKey string `json:"-"`
 }

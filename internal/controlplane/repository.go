@@ -23,6 +23,7 @@ type Repository interface {
 	// Transactional Application CRUD & Membership-Enforced Queries
 	CreateApplicationWithOwner(ctx context.Context, app Application, owner ApplicationMember) error
 	GetApplication(ctx context.Context, workspaceID, developerID, appID string) (Application, error)
+	GetApplicationByWorkspace(ctx context.Context, workspaceID, appID string) (Application, error)
 	ListApplications(ctx context.Context, workspaceID, developerID string, filter ApplicationFilter) ([]Application, error)
 	CountApplications(ctx context.Context, workspaceID string) (int, error)
 	UpdateApplication(ctx context.Context, workspaceID, developerID string, app Application) error

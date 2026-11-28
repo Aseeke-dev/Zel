@@ -22,6 +22,7 @@ type Service struct {
 	client Client
 	cipher *crypto.Cipher
 	cfg    Config
+	trigger DeploymentTrigger
 }
 
 // NewService constructs a GitHub integration Service.

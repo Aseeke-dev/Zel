@@ -225,6 +225,24 @@ func (s *PostgresStore) GetApplication(ctx context.Context, workspaceID, develop
 	return app, nil
 }
 
+// GetApplicationByWorkspace retrieves an application within workspaceID for trusted internal
+// triggers (such as verified GitHub webhooks) where no interactive developer session exists.
+func (s *PostgresStore) GetApplicationByWorkspace(ctx context.Context, workspaceID, appID string) (Application, error) {
+	var app Application
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, workspace_id, created_by, name, description, environment, status, created_at, updated_at
+		FROM applications
+		WHERE workspace_id = $1 AND id = $2
+	`, workspaceID, appID).Scan(
+		&app.ID, &app.WorkspaceID, &app.CreatedBy, &app.Name,
+		&app.Description, &app.Environment, &app.Status, &app.CreatedAt, &app.UpdatedAt,
+	)
+	if err != nil {
+		return Application{}, mapDBError(err)
+	}
+	return app, nil
+}
+
 func (s *PostgresStore) ListApplications(ctx context.Context, workspaceID, developerID string, filter ApplicationFilter) ([]Application, error) {
 	query := `
 		SELECT a.id, a.workspace_id, a.created_by, a.name, a.description, a.environment, a.status, a.created_at, a.updated_at
@@ -953,17 +971,22 @@ func (s *PostgresStore) CreateDeploymentWithJob(ctx context.Context, workspaceID
 		return Deployment{}, false, err
 	}
 
+	if dep.TriggerSource == "" {
+		dep.TriggerSource = "manual"
+	}
+
 	// 2. Idempotency check: if a deployment already exists for (application_id, idempotency_key), return it.
 	if dep.IdempotencyKey != "" {
 		var existing Deployment
 		err := tx.QueryRow(ctx, `
-			SELECT id, application_id, version_id, environment, COALESCE(idempotency_key, ''), status, error_message, triggered_by, started_at, finished_at
+			SELECT id, application_id, version_id, environment, COALESCE(idempotency_key, ''),
+			       status, commit_sha, trigger_source, error_message, triggered_by, started_at, finished_at
 			FROM deployments
 			WHERE application_id = $1 AND idempotency_key = $2
 		`, dep.ApplicationID, dep.IdempotencyKey).Scan(
 			&existing.ID, &existing.ApplicationID, &existing.VersionID, &existing.Environment,
-			&existing.IdempotencyKey, &existing.Status, &existing.ErrorMessage,
-			&existing.TriggeredBy, &existing.StartedAt, &existing.FinishedAt,
+			&existing.IdempotencyKey, &existing.Status, &existing.CommitSHA, &existing.TriggerSource,
+			&existing.ErrorMessage, &existing.TriggeredBy, &existing.StartedAt, &existing.FinishedAt,
 		)
 		if err == nil {
 			_ = tx.Commit(ctx)
@@ -1027,9 +1050,15 @@ func (s *PostgresStore) CreateDeploymentWithJob(ctx context.Context, workspaceID
 
 	// 5. Insert Deployment record in 'queued' state.
 	_, err = tx.Exec(ctx, `
-		INSERT INTO deployments (id, application_id, version_id, environment, idempotency_key, status, error_message, triggered_by, started_at, finished_at)
-		VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, $8, $9, $10)
-	`, dep.ID, dep.ApplicationID, dep.VersionID, dep.Environment, dep.IdempotencyKey, dep.Status, dep.ErrorMessage, dep.TriggeredBy, dep.StartedAt, dep.FinishedAt)
+		INSERT INTO deployments (
+			id, application_id, version_id, environment, idempotency_key,
+			status, commit_sha, trigger_source, error_message, triggered_by, started_at, finished_at
+		)
+		VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, $8, $9, $10, $11, $12)
+	`,
+		dep.ID, dep.ApplicationID, dep.VersionID, dep.Environment, dep.IdempotencyKey,
+		dep.Status, dep.CommitSHA, dep.TriggerSource, dep.ErrorMessage, dep.TriggeredBy, dep.StartedAt, dep.FinishedAt,
+	)
 	if err != nil {
 		return Deployment{}, false, mapDBError(err)
 	}
@@ -1072,14 +1101,14 @@ func (s *PostgresStore) GetDeployment(ctx context.Context, workspaceID, develope
 	var d Deployment
 	err := s.pool.QueryRow(ctx, `
 		SELECT d.id, d.application_id, d.version_id, d.environment, COALESCE(d.idempotency_key, ''),
-		       d.status, d.error_message, d.triggered_by, d.started_at, d.finished_at
+		       d.status, d.commit_sha, d.trigger_source, d.error_message, d.triggered_by, d.started_at, d.finished_at
 		FROM deployments d
 		JOIN applications a ON a.id = d.application_id
 		JOIN application_members am ON am.application_id = a.id
 		WHERE a.workspace_id = $1 AND am.developer_id = $2 AND d.id = $3
 	`, workspaceID, developerID, deploymentID).Scan(
 		&d.ID, &d.ApplicationID, &d.VersionID, &d.Environment, &d.IdempotencyKey,
-		&d.Status, &d.ErrorMessage, &d.TriggeredBy, &d.StartedAt, &d.FinishedAt,
+		&d.Status, &d.CommitSHA, &d.TriggerSource, &d.ErrorMessage, &d.TriggeredBy, &d.StartedAt, &d.FinishedAt,
 	)
 	if err != nil {
 		return Deployment{}, mapDBError(err)
@@ -1094,7 +1123,7 @@ func (s *PostgresStore) ListDeployments(ctx context.Context, workspaceID, develo
 
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, application_id, version_id, environment, COALESCE(idempotency_key, ''),
-		       status, error_message, triggered_by, started_at, finished_at
+		       status, commit_sha, trigger_source, error_message, triggered_by, started_at, finished_at
 		FROM deployments
 		WHERE application_id = $1
 		ORDER BY started_at DESC
@@ -1109,7 +1138,7 @@ func (s *PostgresStore) ListDeployments(ctx context.Context, workspaceID, develo
 		var d Deployment
 		if err := rows.Scan(
 			&d.ID, &d.ApplicationID, &d.VersionID, &d.Environment, &d.IdempotencyKey,
-			&d.Status, &d.ErrorMessage, &d.TriggeredBy, &d.StartedAt, &d.FinishedAt,
+			&d.Status, &d.CommitSHA, &d.TriggerSource, &d.ErrorMessage, &d.TriggeredBy, &d.StartedAt, &d.FinishedAt,
 		); err != nil {
 			return nil, mapDBError(err)
 		}
