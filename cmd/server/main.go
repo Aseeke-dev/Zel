@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"zel/internal/controlplane"
+	"zel/internal/crypto"
 	"zel/internal/database"
+	"zel/internal/github"
 	"zel/internal/middleware"
 	"zel/internal/worker"
 )
@@ -69,6 +71,26 @@ func main() {
 
 	handler := controlplane.NewHandler(svc, rateLimiter)
 	handler.RegisterRoutes(mux, protect)
+
+	cipher, err := crypto.NewCipherFromEnv(os.Getenv("ZEL_ENCRYPTION_KEY"))
+	if err != nil {
+		slog.Error("invalid ZEL_ENCRYPTION_KEY", "error", err)
+		os.Exit(1)
+	}
+
+	ghClient := github.NewHTTPClient(
+		os.Getenv("ZEL_GITHUB_OAUTH_URL"),
+		os.Getenv("ZEL_GITHUB_API_URL"),
+	)
+	ghStore := github.NewStore(pool)
+	ghSvc := github.NewService(ghStore, ghClient, cipher, github.Config{
+		ClientID:      os.Getenv("ZEL_GITHUB_CLIENT_ID"),
+		ClientSecret:  os.Getenv("ZEL_GITHUB_CLIENT_SECRET"),
+		PublicBaseURL: os.Getenv("ZEL_PUBLIC_BASE_URL"),
+	})
+
+	ghSvc.SetDeploymentTrigger(svc)
+	handler.SetGitHubService(ghSvc)
 
 	// Start background deployment worker alongside the HTTP server.
 	workerCtx, cancelWorker := context.WithCancel(context.Background())

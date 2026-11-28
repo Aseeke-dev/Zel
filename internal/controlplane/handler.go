@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"zel/internal/github"
 )
 
 const maxManifestBytes = 1 << 20 // 1 MiB limit for uploaded agent.yaml files
@@ -20,6 +22,12 @@ type TenantEvictor interface {
 type Handler struct {
 	svc     *Service
 	evictor TenantEvictor
+	github  *github.Service
+}
+
+// SetGitHubService attaches the GitHub integration service to the HTTP handler.
+func (h *Handler) SetGitHubService(gh *github.Service) {
+	h.github = gh
 }
 
 // NewHandler constructs a Handler wired to Service and an optional tenant evictor.
@@ -73,6 +81,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, protect func(http.Handler) 
 	mux.Handle("GET /v1/applications/{id}/deployments", protect(http.HandlerFunc(h.handleListDeployments)))
 	mux.Handle("GET /v1/deployments/{id}", protect(http.HandlerFunc(h.handleGetDeployment)))
 	mux.Handle("GET /v1/deployments/{id}/logs", protect(http.HandlerFunc(h.handleListDeploymentLogs)))
+
+	if h.github != nil {
+		h.registerGitHubRoutes(mux, protect)
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
