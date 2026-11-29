@@ -69,12 +69,9 @@ func main() {
 		_, _ = w.Write([]byte(`{"status":"ok","service":"zel-control-plane"}` + "\n"))
 	})
 
-	handler := controlplane.NewHandler(svc, rateLimiter)
-	handler.RegisterRoutes(mux, protect)
-
 	cipher, err := crypto.NewCipherFromEnv(os.Getenv("ZEL_ENCRYPTION_KEY"))
 	if err != nil {
-		slog.Error("invalid ZEL_ENCRYPTION_KEY", "error", err)
+		logger.Error("invalid ZEL_ENCRYPTION_KEY", "error", err)
 		os.Exit(1)
 	}
 
@@ -88,9 +85,11 @@ func main() {
 		ClientSecret:  os.Getenv("ZEL_GITHUB_CLIENT_SECRET"),
 		PublicBaseURL: os.Getenv("ZEL_PUBLIC_BASE_URL"),
 	})
-
 	ghSvc.SetDeploymentTrigger(svc)
+
+	handler := controlplane.NewHandler(svc, rateLimiter)
 	handler.SetGitHubService(ghSvc)
+	handler.RegisterRoutes(mux, protect)
 
 	// Start background deployment worker alongside the HTTP server.
 	workerCtx, cancelWorker := context.WithCancel(context.Background())

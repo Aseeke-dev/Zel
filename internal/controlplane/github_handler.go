@@ -43,7 +43,9 @@ func extractTenantIDs(r *http.Request) (workspaceID, developerID string, ok bool
 func writeGitHubJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(payload)
 }
 
 func writeGitHubError(w http.ResponseWriter, r *http.Request, err error) {
