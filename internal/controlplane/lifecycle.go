@@ -5,50 +5,26 @@ import (
 	"strings"
 )
 
-// allowedAppTransitions defines the directed state graph for an application's lifecycle.
+// allowedAppTransitions defines the directed state graph for an application's interoperability lifecycle.
 // Any transition not explicitly listed here is rejected to prevent invalid state jumps.
 var allowedAppTransitions = map[AppStatus][]AppStatus{
-	AppStatusCreated: {
+	AppStatusDraft: {
 		AppStatusConfigured,
-		AppStatusFailed,
-		AppStatusDeleted,
+		AppStatusDisabled,
 	},
 	AppStatusConfigured: {
-		AppStatusConfigured, // Re-uploading an updated agent.yaml keeps the app configured
-		AppStatusReadyForDeployment,
-		AppStatusFailed,
-		AppStatusSuspended,
-		AppStatusDeleted,
-	},
-	AppStatusReadyForDeployment: {
-		AppStatusDeployed,
-		AppStatusConfigured, // Uploading a new manifest version requires re-verifying readiness
-		AppStatusFailed,
-		AppStatusSuspended,
-		AppStatusDeleted,
-	},
-	AppStatusDeployed: {
-		AppStatusConfigured, // Uploading a new manifest version prepares the next release
-		AppStatusReadyForDeployment,
-		AppStatusFailed,
-		AppStatusSuspended,
-		AppStatusDeleted,
-	},
-	AppStatusFailed: {
-		AppStatusConfigured, // Uploading a fixed manifest recovers from failure
-		AppStatusReadyForDeployment,
-		AppStatusDeleted,
-	},
-	AppStatusSuspended: {
 		AppStatusConfigured,
-		AppStatusReadyForDeployment,
-		AppStatusDeployed,
-		AppStatusDeleted,
+		AppStatusPublished,
+		AppStatusDisabled,
 	},
-	AppStatusDeleted: {}, // Terminal state: deleted applications cannot transition further
+	AppStatusPublished: {
+		AppStatusConfigured,
+		AppStatusDisabled,
+	},
+	AppStatusDisabled: {},
 }
 
-// IsValidAppStatus reports whether status is one of the 7 recognized lifecycle states.
+// IsValidAppStatus reports whether status is one of the 4 recognized lifecycle states.
 func IsValidAppStatus(status AppStatus) bool {
 	_, exists := allowedAppTransitions[status]
 	return exists

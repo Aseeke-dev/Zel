@@ -13,7 +13,7 @@ func TestCipherRoundTripAndRandomNonces(t *testing.T) {
 		t.Fatalf("expected default dev cipher to initialize, got %v", err)
 	}
 
-	secret := "gho_superSecretGitHubOAuthToken12345"
+	secret := "zel_test_secret_token_12345"
 	enc1, err := c.EncryptString(secret)
 	if err != nil {
 		t.Fatalf("encrypt 1 failed: %v", err)

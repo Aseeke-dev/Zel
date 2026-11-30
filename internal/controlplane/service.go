@@ -8,11 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
-	"zel/internal/github"
 	"zel/pkg/manifest"
 )
 
@@ -263,7 +261,7 @@ func (s *Service) CreateApplication(ctx context.Context, workspaceID, developerI
 		Name:        name,
 		Description: strings.TrimSpace(in.Description),
 		Environment: env,
-		Status:      AppStatusCreated,
+		Status:      AppStatusDraft,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
@@ -344,22 +342,20 @@ func (s *Service) DeleteApplication(ctx context.Context, workspaceID, developerI
 
 // --- Descriptor Engine & Lifecycle State Machine (Week 3) ---
 
-// RegisterDescriptorResult bundles the newly created immutable version, its registered
-// components, the normalized manifest, and the updated application lifecycle state.
+// RegisterDescriptorResult bundles the newly created immutable version, the normalized
+// manifest, and the updated application lifecycle state.
 type RegisterDescriptorResult struct {
-	Application Application            `json:"application"`
-	Version     ApplicationVersion     `json:"version"`
-	Components  []ApplicationComponent `json:"components"`
-	Manifest    manifest.Manifest      `json:"manifest"`
+	Application Application        `json:"application"`
+	Version     ApplicationVersion `json:"version"`
+	Manifest    manifest.Manifest  `json:"manifest"`
 }
 
-// DescriptorView returns a stored immutable descriptor version alongside its components.
+// DescriptorView returns a stored immutable descriptor version.
 type DescriptorView struct {
-	ApplicationID string                 `json:"application_id"`
-	Version       ApplicationVersion     `json:"version"`
-	Components    []ApplicationComponent `json:"components"`
-	Manifest      *manifest.Manifest     `json:"manifest,omitempty"`
-	ManifestYAML  string                 `json:"manifest_yaml"`
+	ApplicationID string             `json:"application_id"`
+	Version       ApplicationVersion `json:"version"`
+	Manifest      *manifest.Manifest `json:"manifest,omitempty"`
+	ManifestYAML  string             `json:"manifest_yaml"`
 }
 
 // LifecycleStateView exposes an application's current state and permitted next transitions.
@@ -392,7 +388,7 @@ func (s *Service) ValidateApplicationManifest(ctx context.Context, workspaceID, 
 }
 
 // RegisterDescriptor validates agent.yaml, creates a new immutable version without overwriting
-// prior versions, registers all declared components, and transitions the app to 'configured'.
+// prior versions, and transitions the app to 'configured'.
 func (s *Service) RegisterDescriptor(ctx context.Context, workspaceID, developerID, appID string, rawYAML []byte) (RegisterDescriptorResult, error) {
 	m, err := s.ValidateManifest(rawYAML)
 	if err != nil {
@@ -418,36 +414,7 @@ func (s *Service) RegisterDescriptor(ctx context.Context, workspaceID, developer
 		CreatedAt:       now,
 	}
 
-	// Build components in deterministic sorted key order.
-	compNames := make([]string, 0, len(m.Components))
-	for name := range m.Components {
-		compNames = append(compNames, name)
-	}
-	sort.Strings(compNames)
-
-	components := make([]ApplicationComponent, 0, len(compNames))
-	for _, name := range compNames {
-		spec := m.Components[name]
-		compID, err := NewID("comp")
-		if err != nil {
-			return RegisterDescriptorResult{}, err
-		}
-		components = append(components, ApplicationComponent{
-			ID:              compID,
-			ApplicationID:   appID,
-			VersionID:       verID,
-			Name:            name,
-			ComponentType:   ComponentType(spec.Type),
-			Runtime:         spec.Runtime,
-			Framework:       spec.Framework,
-			Config:          spec.ToConfigMap(),
-			ProviderBinding: map[string]any{},
-			Status:          "configured",
-			CreatedAt:       now,
-		})
-	}
-
-	createdVer, updatedApp, err := s.repo.RegisterDescriptor(ctx, workspaceID, developerID, ver, components)
+	createdVer, updatedApp, err := s.repo.RegisterDescriptor(ctx, workspaceID, developerID, ver)
 	if err != nil {
 		return RegisterDescriptorResult{}, err
 	}
@@ -455,7 +422,6 @@ func (s *Service) RegisterDescriptor(ctx context.Context, workspaceID, developer
 	return RegisterDescriptorResult{
 		Application: updatedApp,
 		Version:     createdVer,
-		Components:  components,
 		Manifest:    m,
 	}, nil
 }
@@ -473,15 +439,9 @@ func (s *Service) GetDescriptor(ctx context.Context, workspaceID, developerID, a
 		return DescriptorView{}, err
 	}
 
-	components, err := s.repo.ListComponents(ctx, workspaceID, developerID, appID, ver.ID)
-	if err != nil {
-		return DescriptorView{}, err
-	}
-
 	view := DescriptorView{
 		ApplicationID: appID,
 		Version:       ver,
-		Components:    components,
 		ManifestYAML:  ver.ManifestYAML,
 	}
 	if ver.ManifestYAML != "" {
@@ -602,206 +562,4 @@ func (s *Service) GetApplicationVersion(ctx context.Context, workspaceID, develo
 
 func (s *Service) ListApplicationVersions(ctx context.Context, workspaceID, developerID, appID string) ([]ApplicationVersion, error) {
 	return s.repo.ListApplicationVersions(ctx, workspaceID, developerID, appID)
-}
-
-type RegisterComponentInput struct {
-	Name          string         `json:"name"`
-	ComponentType ComponentType  `json:"component_type"`
-	Runtime       string         `json:"runtime"`
-	Framework     string         `json:"framework"`
-	Config        map[string]any `json:"config"`
-}
-
-func (s *Service) RegisterComponent(ctx context.Context, workspaceID, developerID, appID, versionID string, in RegisterComponentInput) (ApplicationComponent, error) {
-	name := strings.TrimSpace(in.Name)
-	if name == "" {
-		return ApplicationComponent{}, fmt.Errorf("%w: component name is required", ErrInvalidInput)
-	}
-	switch in.ComponentType {
-	case ComponentCompute, ComponentBackend, ComponentDatabase, ComponentStorage, ComponentWorker:
-	default:
-		return ApplicationComponent{}, fmt.Errorf("%w: component_type must be compute, backend, database, storage, or worker", ErrInvalidInput)
-	}
-
-	compID, err := NewID("comp")
-	if err != nil {
-		return ApplicationComponent{}, err
-	}
-
-	cfg := in.Config
-	if cfg == nil {
-		cfg = map[string]any{}
-	}
-
-	comp := ApplicationComponent{
-		ID:              compID,
-		ApplicationID:   appID,
-		VersionID:       versionID,
-		Name:            name,
-		ComponentType:   in.ComponentType,
-		Runtime:         strings.TrimSpace(in.Runtime),
-		Framework:       strings.TrimSpace(in.Framework),
-		Config:          cfg,
-		ProviderBinding: map[string]any{},
-		Status:          "configured",
-		CreatedAt:       time.Now().UTC(),
-	}
-	if err := s.repo.RegisterComponent(ctx, workspaceID, developerID, comp); err != nil {
-		return ApplicationComponent{}, err
-	}
-	return comp, nil
-}
-
-func (s *Service) ListComponents(ctx context.Context, workspaceID, developerID, appID, versionID string) ([]ApplicationComponent, error) {
-	return s.repo.ListComponents(ctx, workspaceID, developerID, appID, versionID)
-}
-
-func (s *Service) ListLatestComponents(ctx context.Context, workspaceID, developerID, appID string) ([]ApplicationComponent, error) {
-	return s.repo.ListLatestApplicationComponents(ctx, workspaceID, developerID, appID)
-}
-
-// --- Deployments & GitHub Webhook Triggers ---
-
-func (s *Service) CreateDeployment(ctx context.Context, workspaceID, developerID, appID string, in CreateDeploymentInput) (Deployment, bool, error) {
-	verID := strings.TrimSpace(in.VersionID)
-	env := strings.ToLower(strings.TrimSpace(in.Environment))
-	if env != "" && env != "development" && env != "staging" && env != "production" {
-		return Deployment{}, false, fmt.Errorf("%w: environment must be development, staging, or production", ErrInvalidInput)
-	}
-
-	triggerSource := strings.TrimSpace(in.TriggerSource)
-	if triggerSource == "" {
-		triggerSource = "manual"
-	}
-
-	depID, err := NewID("dep")
-	if err != nil {
-		return Deployment{}, false, err
-	}
-
-	startedAt := time.Now().UTC()
-	dep := Deployment{
-		ID:             depID,
-		ApplicationID:  appID,
-		VersionID:      verID,
-		Environment:    env,
-		CommitSHA:      strings.TrimSpace(in.CommitSHA),
-		TriggerSource:  triggerSource,
-		IdempotencyKey: strings.TrimSpace(in.IdempotencyKey),
-		Status:         DeploymentQueued,
-		TriggeredBy:    developerID,
-		StartedAt:      &startedAt,
-	}
-	return s.repo.CreateDeploymentWithJob(ctx, workspaceID, developerID, dep)
-}
-
-// TriggerGitHubDeployment implements github.DeploymentTrigger so validated webhook push events
-// automatically enqueue asynchronous deployments in the control-plane job queue.
-func (s *Service) TriggerGitHubDeployment(
-	ctx context.Context,
-	req github.DeploymentTriggerRequest,
-) (github.TriggeredDeployment, error) {
-	app, err := s.repo.GetApplicationByWorkspace(ctx, req.WorkspaceID, req.ApplicationID)
-	if err != nil {
-		return github.TriggeredDeployment{}, err
-	}
-
-	// Ensure an immutable version exists; if the developer connected GitHub before uploading
-	// an agent.yaml descriptor, create an initial repository-backed version snapshot automatically.
-	latestVer, verErr := s.repo.GetLatestApplicationVersion(ctx, req.WorkspaceID, app.CreatedBy, req.ApplicationID)
-	if verErr != nil {
-		if !errors.Is(verErr, ErrNotFound) {
-			return github.TriggeredDeployment{}, verErr
-		}
-
-		verID, idErr := NewID("ver")
-		if idErr != nil {
-			return github.TriggeredDeployment{}, idErr
-		}
-		compID, idErr := NewID("comp")
-		if idErr != nil {
-			return github.TriggeredDeployment{}, idErr
-		}
-
-		now := time.Now().UTC()
-		createdVer, _, createVerErr := s.repo.RegisterDescriptor(
-			ctx,
-			req.WorkspaceID,
-			app.CreatedBy,
-			ApplicationVersion{
-				ID:              verID,
-				ApplicationID:   req.ApplicationID,
-				SemanticVersion: "0.1.0",
-				SchemaVersion:   manifest.APIVersionZelV1,
-				ManifestYAML:    fmt.Sprintf("# Auto-configured from GitHub push (%s @ %s)\n", req.Branch, req.CommitSHA),
-				Interfaces:      []manifest.InterfaceSpec{{Protocol: "rest"}, {Protocol: "mcp"}},
-				Capabilities:    []manifest.CapabilitySpec{},
-				CreatedBy:       app.CreatedBy,
-				CreatedAt:       now,
-			},
-			[]ApplicationComponent{
-				{
-					ID:              compID,
-					ApplicationID:   req.ApplicationID,
-					VersionID:       verID,
-					Name:            "app",
-					ComponentType:   ComponentCompute,
-					Runtime:         "auto",
-					Config:          map[string]any{},
-					ProviderBinding: map[string]any{},
-					Status:          "configured",
-					CreatedAt:       now,
-				},
-			},
-		)
-		if createVerErr != nil {
-			return github.TriggeredDeployment{}, createVerErr
-		}
-		latestVer = createdVer
-	}
-
-	depID, err := NewID("dep")
-	if err != nil {
-		return github.TriggeredDeployment{}, err
-	}
-
-	startedAt := time.Now().UTC()
-	dep, _, err := s.repo.CreateDeploymentWithJob(
-		ctx,
-		req.WorkspaceID,
-		app.CreatedBy,
-		Deployment{
-			ID:             depID,
-			ApplicationID:  req.ApplicationID,
-			VersionID:      latestVer.ID,
-			Environment:    app.Environment,
-			CommitSHA:      strings.TrimSpace(req.CommitSHA),
-			TriggerSource:  "github_webhook",
-			IdempotencyKey: strings.TrimSpace(req.IdempotencyKey),
-			Status:         DeploymentQueued,
-			TriggeredBy:    app.CreatedBy,
-			StartedAt:      &startedAt,
-		},
-	)
-	if err != nil {
-		return github.TriggeredDeployment{}, err
-	}
-
-	return github.TriggeredDeployment{
-		ApplicationID: dep.ApplicationID,
-		DeploymentID:  dep.ID,
-		Status:        string(dep.Status),
-	}, nil
-}
-
-func (s *Service) GetDeployment(ctx context.Context, workspaceID, developerID, deploymentID string) (Deployment, error) {
-	return s.repo.GetDeployment(ctx, workspaceID, developerID, deploymentID)
-}
-
-func (s *Service) ListDeployments(ctx context.Context, workspaceID, developerID, appID string) ([]Deployment, error) {
-	return s.repo.ListDeployments(ctx, workspaceID, developerID, appID)
-}
-
-func (s *Service) ListDeploymentLogs(ctx context.Context, workspaceID, developerID, deploymentID string) ([]DeploymentLog, error) {
-	return s.repo.ListDeploymentLogs(ctx, workspaceID, developerID, deploymentID)
 }

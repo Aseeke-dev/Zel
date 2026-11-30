@@ -7,16 +7,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
 	"zel/internal/controlplane"
-	"zel/internal/crypto"
 	"zel/internal/database"
-	"zel/internal/github"
 	"zel/internal/middleware"
-	"zel/internal/worker"
 )
 
 const (
@@ -69,39 +65,8 @@ func main() {
 		_, _ = w.Write([]byte(`{"status":"ok","service":"zel-control-plane"}` + "\n"))
 	})
 
-	cipher, err := crypto.NewCipherFromEnv(os.Getenv("ZEL_ENCRYPTION_KEY"))
-	if err != nil {
-		logger.Error("invalid ZEL_ENCRYPTION_KEY", "error", err)
-		os.Exit(1)
-	}
-
-	ghClient := github.NewHTTPClient(
-		os.Getenv("ZEL_GITHUB_OAUTH_URL"),
-		os.Getenv("ZEL_GITHUB_API_URL"),
-	)
-	ghStore := github.NewStore(pool)
-	ghSvc := github.NewService(ghStore, ghClient, cipher, github.Config{
-		ClientID:      os.Getenv("ZEL_GITHUB_CLIENT_ID"),
-		ClientSecret:  os.Getenv("ZEL_GITHUB_CLIENT_SECRET"),
-		PublicBaseURL: os.Getenv("ZEL_PUBLIC_BASE_URL"),
-	})
-	ghSvc.SetDeploymentTrigger(svc)
-
 	handler := controlplane.NewHandler(svc, rateLimiter)
-	handler.SetGitHubService(ghSvc)
 	handler.RegisterRoutes(mux, protect)
-
-	// Start background deployment worker alongside the HTTP server.
-	workerCtx, cancelWorker := context.WithCancel(context.Background())
-	provisioner := worker.NewSimulatedProvisioner(200 * time.Millisecond)
-	deploymentWorker := worker.NewDeploymentWorker(store, provisioner, worker.DefaultConfig(), logger)
-
-	var workerWG sync.WaitGroup
-	workerWG.Add(1)
-	go func() {
-		defer workerWG.Done()
-		deploymentWorker.Start(workerCtx)
-	}()
 
 	srv := &http.Server{
 		Addr:              ":" + port,
@@ -124,7 +89,7 @@ func main() {
 	signal.Notify(stopSig, os.Interrupt, syscall.SIGTERM)
 	<-stopSig
 
-	logger.Info("shutdown signal received; draining HTTP requests and background workers")
+	logger.Info("shutdown signal received; draining HTTP requests")
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShutdown()
@@ -132,8 +97,5 @@ func main() {
 		logger.Error("http server graceful shutdown error", "error", err)
 	}
 
-	// Cancel worker polling loop and wait for any in-flight deployment job to finish cleanly.
-	cancelWorker()
-	workerWG.Wait()
 	logger.Info("zel control plane stopped cleanly")
 }

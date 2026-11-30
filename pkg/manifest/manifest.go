@@ -95,8 +95,7 @@ type ComponentSpec struct {
 	Environment map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
 }
 
-// ToConfigMap converts component-specific settings into a JSON-serializable map
-// for persistence in PostgreSQL's application_components.config JSONB column.
+// ToConfigMap converts component-specific settings into a JSON-serializable map.
 func (c ComponentSpec) ToConfigMap() map[string]any {
 	cfg := make(map[string]any)
 	if c.Engine != "" {
