@@ -1,27 +1,27 @@
 package controlplane
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 )
 
-const maxManifestBytes = 1 << 20 // 1 MiB limit for uploaded agent.yaml files
+const maxControlPlaneBodyBytes = 1 << 20 // 1 MiB
 
-type TenantEvictor interface {
-	EvictTenant(workspaceID string)
-}
-
-// Handler exposes Zel's versioned REST control-plane endpoints.
+// Handler exposes Control Plane REST endpoints.
 type Handler struct {
 	svc     *Service
 	evictor TenantEvictor
 }
 
-// NewHandler constructs a Handler wired to Service and an optional tenant evictor.
+type TenantEvictor interface {
+	EvictTenant(workspaceID string)
+}
+
+// NewHandler constructs a Control Plane HTTP handler.
 func NewHandler(svc *Service, evictor TenantEvictor) *Handler {
 	return &Handler{
 		svc:     svc,
@@ -29,37 +29,32 @@ func NewHandler(svc *Service, evictor TenantEvictor) *Handler {
 	}
 }
 
-// RegisterRoutes attaches public and tenant-protected endpoints to mux.
+// RegisterRoutes mounts all Control Plane endpoints onto mux.
 func (h *Handler) RegisterRoutes(mux *http.ServeMux, protect func(http.Handler) http.Handler) {
-	// Public developer onboarding
+	// Public tenant onboarding endpoint
 	mux.HandleFunc("POST /v1/developers", h.handleOnboardDeveloper)
 
-	// Workspace & standalone manifest validation
-	mux.Handle("GET /v1/me", protect(http.HandlerFunc(h.handleGetMe)))
-	mux.Handle("DELETE /v1/workspaces/current", protect(http.HandlerFunc(h.handleDeleteWorkspace)))
-	mux.Handle("POST /v1/manifest:validate", protect(http.HandlerFunc(h.handleValidateManifestGlobal)))
+	// Authenticated identity & workspace endpoints
+	mux.Handle("GET /v1/whoami", protect(http.HandlerFunc(h.handleWhoAmI)))
+	mux.Handle("GET /v1/workspaces/current", protect(http.HandlerFunc(h.handleGetCurrentWorkspace)))
+	mux.Handle("DELETE /v1/workspaces/current", protect(http.HandlerFunc(h.handleDeleteCurrentWorkspace)))
 
-	// Applications CRUD
+	// Application registration & interoperability lifecycle
 	mux.Handle("POST /v1/applications", protect(http.HandlerFunc(h.handleCreateApplication)))
 	mux.Handle("GET /v1/applications", protect(http.HandlerFunc(h.handleListApplications)))
 	mux.Handle("GET /v1/applications/{id}", protect(http.HandlerFunc(h.handleGetApplication)))
 	mux.Handle("PATCH /v1/applications/{id}", protect(http.HandlerFunc(h.handleUpdateApplication)))
 	mux.Handle("DELETE /v1/applications/{id}", protect(http.HandlerFunc(h.handleDeleteApplication)))
 
-	// Application Descriptor Engine & Lifecycle State Machine
-	mux.Handle("POST /v1/applications/{id}/manifest:validate", protect(http.HandlerFunc(h.handleValidateAppManifest)))
-	mux.Handle("POST /v1/applications/{id}/descriptor", protect(http.HandlerFunc(h.handleRegisterDescriptor)))
-	mux.Handle("GET /v1/applications/{id}/descriptor", protect(http.HandlerFunc(h.handleGetLatestDescriptor)))
-	mux.Handle("GET /v1/applications/{id}/versions/{version_id}/descriptor", protect(http.HandlerFunc(h.handleGetVersionDescriptor)))
 	mux.Handle("GET /v1/applications/{id}/lifecycle", protect(http.HandlerFunc(h.handleGetLifecycle)))
 	mux.Handle("POST /v1/applications/{id}/lifecycle", protect(http.HandlerFunc(h.handleTransitionLifecycle)))
 
-	// Application Membership RBAC
-	mux.Handle("GET /v1/applications/{id}/members", protect(http.HandlerFunc(h.handleListApplicationMembers)))
+	// Application membership RBAC
 	mux.Handle("POST /v1/applications/{id}/members", protect(http.HandlerFunc(h.handleAddApplicationMember)))
+	mux.Handle("GET /v1/applications/{id}/members", protect(http.HandlerFunc(h.handleListApplicationMembers)))
 	mux.Handle("DELETE /v1/applications/{id}/members/{developer_id}", protect(http.HandlerFunc(h.handleRemoveApplicationMember)))
 
-	// Application Versions
+	// Immutable configuration & capability version snapshots
 	mux.Handle("POST /v1/applications/{id}/versions", protect(http.HandlerFunc(h.handleCreateVersion)))
 	mux.Handle("GET /v1/applications/{id}/versions", protect(http.HandlerFunc(h.handleListVersions)))
 	mux.Handle("GET /v1/applications/{id}/versions/{version_id}", protect(http.HandlerFunc(h.handleGetVersion)))
@@ -69,29 +64,20 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(payload)
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
-	reqID := r.Header.Get("X-Request-ID")
-
-	var mve *ManifestValidationError
-	if errors.As(err, &mve) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error": map[string]any{
-				"code":       "invalid_manifest",
-				"message":    mve.Error(),
-				"details":    mve.Validation.Errors,
-				"request_id": reqID,
-			},
-		})
-		return
+	reqID := w.Header().Get("X-Request-ID")
+	if reqID == "" {
+		reqID = r.Header.Get("X-Request-ID")
 	}
 
 	status := http.StatusInternalServerError
 	code := "internal_error"
-	msg := "an internal error occurred"
+	msg := "an internal server error occurred"
 
 	switch {
 	case errors.Is(err, ErrInvalidInput):
@@ -101,7 +87,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, ErrUnauthorized):
 		status = http.StatusUnauthorized
 		code = "unauthorized"
-		msg = "invalid or missing credentials"
+		msg = err.Error()
 	case errors.Is(err, ErrForbidden):
 		status = http.StatusForbidden
 		code = "forbidden"
@@ -109,11 +95,11 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, ErrNotFound):
 		status = http.StatusNotFound
 		code = "not_found"
-		msg = "requested resource was not found"
+		msg = err.Error()
 	case errors.Is(err, ErrConflict):
 		status = http.StatusConflict
 		code = "conflict"
-		msg = "resource already exists"
+		msg = err.Error()
 	case errors.Is(err, ErrQuotaExceeded):
 		status = http.StatusTooManyRequests
 		code = "quota_exceeded"
@@ -121,7 +107,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 
 	writeJSON(w, status, map[string]any{
-		"error": map[string]string{
+		"error": map[string]any{
 			"code":       code,
 			"message":    msg,
 			"request_id": reqID,
@@ -130,64 +116,26 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func decodeStrictJSON(r *http.Request, dst any) error {
-	if r.Body == nil {
-		return fmt.Errorf("%w: request body is required", ErrInvalidInput)
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxControlPlaneBodyBytes))
+	if err != nil {
+		return fmt.Errorf("%w: read body: %v", ErrInvalidInput, err)
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxManifestBytes))
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return fmt.Errorf("%w: request body cannot be empty", ErrInvalidInput)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		return fmt.Errorf("%w: invalid json: %v", ErrInvalidInput, err)
 	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return fmt.Errorf("%w: request body must contain a single JSON object", ErrInvalidInput)
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("%w: unexpected trailing data", ErrInvalidInput)
 	}
 	return nil
 }
 
-// readManifestPayload accepts either raw agent.yaml bytes (e.g., Content-Type: application/yaml
-// or curl --data-binary @agent.yaml) or a JSON envelope {"manifest_yaml": "..."}.
-func readManifestPayload(r *http.Request) ([]byte, error) {
-	if r.Body == nil {
-		return nil, fmt.Errorf("%w: agent.yaml payload is required", ErrInvalidInput)
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxManifestBytes))
-	if err != nil {
-		return nil, fmt.Errorf("%w: failed to read request body: %v", ErrInvalidInput, err)
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil, fmt.Errorf("%w: agent.yaml payload cannot be empty", ErrInvalidInput)
-	}
-
-	contentType := strings.ToLower(r.Header.Get("Content-Type"))
-	if strings.Contains(contentType, "application/json") {
-		var envelope struct {
-			ManifestYAML string `json:"manifest_yaml"`
-		}
-		dec := json.NewDecoder(strings.NewReader(string(raw)))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&envelope); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
-		}
-		if strings.TrimSpace(envelope.ManifestYAML) == "" {
-			return nil, fmt.Errorf("%w: manifest_yaml field is required", ErrInvalidInput)
-		}
-		return []byte(envelope.ManifestYAML), nil
-	}
-
-	return raw, nil
-}
-
-func mustTenant(w http.ResponseWriter, r *http.Request) (TenantContext, bool) {
-	tc, ok := TenantFromContext(r.Context())
-	if !ok {
-		writeError(w, r, ErrUnauthorized)
-		return TenantContext{}, false
-	}
-	return tc, true
-}
-
-// --- Onboarding & Workspace ---
-
+// POST /v1/developers
 func (h *Handler) handleOnboardDeveloper(w http.ResponseWriter, r *http.Request) {
 	var in OnboardInput
 	if err := decodeStrictJSON(r, &in); err != nil {
@@ -202,38 +150,51 @@ func (h *Handler) handleOnboardDeveloper(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusCreated, res)
 }
 
-func (h *Handler) handleGetMe(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+// GET /v1/whoami
+func (h *Handler) handleWhoAmI(w http.ResponseWriter, r *http.Request) {
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"developer": tc.Developer,
 		"workspace": tc.Workspace,
-		"role":      tc.Role,
 	})
 }
 
-func (h *Handler) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+// GET /v1/workspaces/current
+func (h *Handler) handleGetCurrentWorkspace(w http.ResponseWriter, r *http.Request) {
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
-	if err := h.svc.DeleteCurrentWorkspace(r.Context(), tc.WorkspaceID, tc.DeveloperID); err != nil {
+	writeJSON(w, http.StatusOK, tc.Workspace)
+}
+
+// DELETE /v1/workspaces/current
+func (h *Handler) handleDeleteCurrentWorkspace(w http.ResponseWriter, r *http.Request) {
+	tc, ok := TenantFromContext(r.Context())
+	if !ok {
+		writeError(w, r, ErrUnauthorized)
+		return
+	}
+	if err := h.svc.DeleteCurrentWorkspace(r.Context(), tc.Workspace.ID, tc.Developer.ID); err != nil {
 		writeError(w, r, err)
 		return
 	}
 	if h.evictor != nil {
-		h.evictor.EvictTenant(tc.WorkspaceID)
+		h.evictor.EvictTenant(tc.Workspace.ID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// --- Applications CRUD ---
-
+// POST /v1/applications
 func (h *Handler) handleCreateApplication(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
 	var in CreateApplicationInput
@@ -241,7 +202,7 @@ func (h *Handler) handleCreateApplication(w http.ResponseWriter, r *http.Request
 		writeError(w, r, err)
 		return
 	}
-	app, err := h.svc.CreateApplication(r.Context(), tc.WorkspaceID, tc.DeveloperID, in)
+	app, err := h.svc.CreateApplication(r.Context(), tc.Workspace.ID, tc.Developer.ID, in)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -249,18 +210,19 @@ func (h *Handler) handleCreateApplication(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusCreated, app)
 }
 
+// GET /v1/applications
 func (h *Handler) handleListApplications(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
-	q := r.URL.Query()
 	filter := ApplicationFilter{
-		OwnerID:     strings.TrimSpace(q.Get("owner")),
-		Environment: strings.ToLower(strings.TrimSpace(q.Get("environment"))),
-		Status:      AppStatus(strings.ToLower(strings.TrimSpace(q.Get("status")))),
+		OwnerID:     r.URL.Query().Get("owner"),
+		Environment: r.URL.Query().Get("environment"),
+		Status:      AppStatus(r.URL.Query().Get("status")),
 	}
-	apps, err := h.svc.ListApplications(r.Context(), tc.WorkspaceID, tc.DeveloperID, filter)
+	apps, err := h.svc.ListApplications(r.Context(), tc.Workspace.ID, tc.Developer.ID, filter)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -271,12 +233,14 @@ func (h *Handler) handleListApplications(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+// GET /v1/applications/{id}
 func (h *Handler) handleGetApplication(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
-	app, err := h.svc.GetApplication(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"))
+	app, err := h.svc.GetApplication(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -284,9 +248,11 @@ func (h *Handler) handleGetApplication(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, app)
 }
 
+// PATCH /v1/applications/{id}
 func (h *Handler) handleUpdateApplication(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
 	var in UpdateApplicationInput
@@ -294,7 +260,7 @@ func (h *Handler) handleUpdateApplication(w http.ResponseWriter, r *http.Request
 		writeError(w, r, err)
 		return
 	}
-	app, err := h.svc.UpdateApplication(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), in)
+	app, err := h.svc.UpdateApplication(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"), in)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -302,126 +268,28 @@ func (h *Handler) handleUpdateApplication(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, app)
 }
 
+// DELETE /v1/applications/{id}
 func (h *Handler) handleDeleteApplication(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
-	if err := h.svc.DeleteApplication(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id")); err != nil {
+	if err := h.svc.DeleteApplication(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id")); err != nil {
 		writeError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// --- Application Descriptor Engine & Lifecycle State Machine ---
-
-func (h *Handler) handleValidateManifestGlobal(w http.ResponseWriter, r *http.Request) {
-	if _, ok := mustTenant(w, r); !ok {
-		return
-	}
-	rawYAML, err := readManifestPayload(r)
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
-	parsed, err := h.svc.ValidateManifest(rawYAML)
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"valid":    true,
-		"manifest": parsed,
-	})
-}
-
-func (h *Handler) handleValidateAppManifest(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
-	if !ok {
-		return
-	}
-	rawYAML, err := readManifestPayload(r)
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
-	parsed, err := h.svc.ValidateApplicationManifest(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), rawYAML)
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"valid":    true,
-		"manifest": parsed,
-	})
-}
-
-func (h *Handler) handleRegisterDescriptor(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
-	if !ok {
-		return
-	}
-	rawYAML, err := readManifestPayload(r)
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
-	res, err := h.svc.RegisterDescriptor(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), rawYAML)
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, res)
-}
-
-func (h *Handler) writeDescriptorResponse(w http.ResponseWriter, r *http.Request, view DescriptorView) {
-	accept := strings.ToLower(r.Header.Get("Accept"))
-	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
-	if format == "yaml" || strings.Contains(accept, "application/yaml") || strings.Contains(accept, "text/yaml") {
-		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(view.ManifestYAML))
-		if !strings.HasSuffix(view.ManifestYAML, "\n") {
-			_, _ = w.Write([]byte("\n"))
-		}
-		return
-	}
-	writeJSON(w, http.StatusOK, view)
-}
-
-func (h *Handler) handleGetLatestDescriptor(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
-	if !ok {
-		return
-	}
-	view, err := h.svc.GetDescriptor(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), "")
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
-	h.writeDescriptorResponse(w, r, view)
-}
-
-func (h *Handler) handleGetVersionDescriptor(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
-	if !ok {
-		return
-	}
-	view, err := h.svc.GetDescriptor(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), r.PathValue("version_id"))
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
-	h.writeDescriptorResponse(w, r, view)
-}
-
+// GET /v1/applications/{id}/lifecycle
 func (h *Handler) handleGetLifecycle(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
-	state, err := h.svc.GetLifecycleState(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"))
+	state, err := h.svc.GetLifecycleState(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -429,9 +297,11 @@ func (h *Handler) handleGetLifecycle(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, state)
 }
 
+// POST /v1/applications/{id}/lifecycle
 func (h *Handler) handleTransitionLifecycle(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
 	var in struct {
@@ -441,8 +311,7 @@ func (h *Handler) handleTransitionLifecycle(w http.ResponseWriter, r *http.Reque
 		writeError(w, r, err)
 		return
 	}
-	target := AppStatus(strings.ToLower(strings.TrimSpace(string(in.Status))))
-	state, err := h.svc.TransitionLifecycle(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), target)
+	state, err := h.svc.TransitionLifecycle(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"), in.Status)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -450,14 +319,34 @@ func (h *Handler) handleTransitionLifecycle(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, state)
 }
 
-// --- Application Membership RBAC ---
-
-func (h *Handler) handleListApplicationMembers(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+// POST /v1/applications/{id}/members
+func (h *Handler) handleAddApplicationMember(w http.ResponseWriter, r *http.Request) {
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
-	members, err := h.svc.ListApplicationMembers(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"))
+	var in AddApplicationMemberInput
+	if err := decodeStrictJSON(r, &in); err != nil {
+		writeError(w, r, err)
+		return
+	}
+	member, err := h.svc.AddApplicationMember(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"), in)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, member)
+}
+
+// GET /v1/applications/{id}/members
+func (h *Handler) handleListApplicationMembers(w http.ResponseWriter, r *http.Request) {
+	tc, ok := TenantFromContext(r.Context())
+	if !ok {
+		writeError(w, r, ErrUnauthorized)
+		return
+	}
+	members, err := h.svc.ListApplicationMembers(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -468,41 +357,25 @@ func (h *Handler) handleListApplicationMembers(w http.ResponseWriter, r *http.Re
 	})
 }
 
-func (h *Handler) handleAddApplicationMember(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
-	if !ok {
-		return
-	}
-	var in AddApplicationMemberInput
-	if err := decodeStrictJSON(r, &in); err != nil {
-		writeError(w, r, err)
-		return
-	}
-	member, err := h.svc.AddApplicationMember(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), in)
-	if err != nil {
-		writeError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, member)
-}
-
+// DELETE /v1/applications/{id}/members/{developer_id}
 func (h *Handler) handleRemoveApplicationMember(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
-	if err := h.svc.RemoveApplicationMember(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), r.PathValue("developer_id")); err != nil {
+	if err := h.svc.RemoveApplicationMember(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"), r.PathValue("developer_id")); err != nil {
 		writeError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// --- Versions & Components ---
-
+// POST /v1/applications/{id}/versions
 func (h *Handler) handleCreateVersion(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
 	var in CreateVersionInput
@@ -510,7 +383,7 @@ func (h *Handler) handleCreateVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	ver, err := h.svc.CreateApplicationVersion(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), in)
+	ver, err := h.svc.CreateApplicationVersion(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"), in)
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -518,12 +391,14 @@ func (h *Handler) handleCreateVersion(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, ver)
 }
 
+// GET /v1/applications/{id}/versions
 func (h *Handler) handleListVersions(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
-	versions, err := h.svc.ListApplicationVersions(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"))
+	versions, err := h.svc.ListApplicationVersions(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -534,12 +409,14 @@ func (h *Handler) handleListVersions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// GET /v1/applications/{id}/versions/{version_id}
 func (h *Handler) handleGetVersion(w http.ResponseWriter, r *http.Request) {
-	tc, ok := mustTenant(w, r)
+	tc, ok := TenantFromContext(r.Context())
 	if !ok {
+		writeError(w, r, ErrUnauthorized)
 		return
 	}
-	ver, err := h.svc.GetApplicationVersion(r.Context(), tc.WorkspaceID, tc.DeveloperID, r.PathValue("id"), r.PathValue("version_id"))
+	ver, err := h.svc.GetApplicationVersion(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"), r.PathValue("version_id"))
 	if err != nil {
 		writeError(w, r, err)
 		return

@@ -5,48 +5,42 @@ import (
 	"encoding/hex"
 	"fmt"
 	"time"
-
-	"zel/pkg/manifest"
 )
 
-// NewID generates a Stripe-style prefixed opaque identifier (e.g., "app_9f82c1...").
+// NewID generates a cryptographically random prefixed identifier (e.g., app_..., ws_...).
 func NewID(prefix string) (string, error) {
-	b := make([]byte, 12) // 96 bits of cryptographic randomness
-	if _, err := rand.Read(b); err != nil {
-		return "", fmt.Errorf("generate random id: %w", err)
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate id: %w", err)
 	}
-	return prefix + "_" + hex.EncodeToString(b), nil
+	return prefix + "_" + hex.EncodeToString(b[:]), nil
 }
 
-// AppStatus represents the interoperability lifecycle state of an application.
-type AppStatus string
+// --- Tenants, Developers & Membership ---
+
+type WorkspaceRole string
 
 const (
-	AppStatusDraft      AppStatus = "draft"
-	AppStatusConfigured AppStatus = "configured"
-	AppStatusPublished  AppStatus = "published"
-	AppStatusDisabled   AppStatus = "disabled"
+	RoleOwner     WorkspaceRole = "owner"
+	RoleAdmin     WorkspaceRole = "admin"
+	RoleDeveloper WorkspaceRole = "developer"
+	RoleViewer    WorkspaceRole = "viewer"
 )
 
-// MemberRole defines RBAC permissions at the tenant Workspace level.
-type MemberRole string
+type TenantQuotas struct {
+	MaxApplications int     `json:"max_applications"`
+	RequestsPerSec  float64 `json:"requests_per_sec"`
+	BurstSize       int     `json:"burst_size"`
+}
 
-const (
-	RoleOwner  MemberRole = "owner"
-	RoleAdmin  MemberRole = "admin"
-	RoleMember MemberRole = "member"
-)
+func DefaultTenantQuotas() TenantQuotas {
+	return TenantQuotas{
+		MaxApplications: 25,
+		RequestsPerSec:  20.0,
+		BurstSize:       40,
+	}
+}
 
-// AppMemberRole defines fine-grained RBAC permissions on an individual Application.
-type AppMemberRole string
-
-const (
-	AppRoleOwner      AppMemberRole = "owner"
-	AppRoleMaintainer AppMemberRole = "maintainer"
-	AppRoleViewer     AppMemberRole = "viewer"
-)
-
-// Developer represents an individual developer account on Zel.
 type Developer struct {
 	ID        string    `json:"id"`
 	Email     string    `json:"email"`
@@ -55,23 +49,6 @@ type Developer struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// TenantQuotas enforces noisy-neighbor resource boundaries per workspace.
-type TenantQuotas struct {
-	MaxApplications int     `json:"max_applications"`
-	RequestsPerSec  float64 `json:"requests_per_sec"`
-	BurstSize       int     `json:"burst_size"`
-}
-
-// DefaultTenantQuotas returns safe baseline limits for newly onboarded tenants.
-func DefaultTenantQuotas() TenantQuotas {
-	return TenantQuotas{
-		MaxApplications: 5,
-		RequestsPerSec:  10.0,
-		BurstSize:       20,
-	}
-}
-
-// Workspace is the primary multi-tenant isolation and quota boundary.
 type Workspace struct {
 	ID        string       `json:"id"`
 	Name      string       `json:"name"`
@@ -82,15 +59,13 @@ type Workspace struct {
 	UpdatedAt time.Time    `json:"updated_at"`
 }
 
-// WorkspaceMember links a Developer to a Workspace with a workspace-level role.
 type WorkspaceMember struct {
-	WorkspaceID string     `json:"workspace_id"`
-	DeveloperID string     `json:"developer_id"`
-	Role        MemberRole `json:"role"`
-	JoinedAt    time.Time  `json:"joined_at"`
+	WorkspaceID string        `json:"workspace_id"`
+	DeveloperID string        `json:"developer_id"`
+	Role        WorkspaceRole `json:"role"`
+	JoinedAt    time.Time     `json:"joined_at"`
 }
 
-// APIKey authenticates CLI/API requests and binds them to a Developer + Workspace.
 type APIKey struct {
 	ID          string    `json:"id"`
 	WorkspaceID string    `json:"workspace_id"`
@@ -100,7 +75,25 @@ type APIKey struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-// Application is a logical integration owned by a single Workspace.
+// --- Applications & Interoperability Lifecycle ---
+
+type AppStatus string
+
+const (
+	AppStatusDraft      AppStatus = "draft"
+	AppStatusConfigured AppStatus = "configured"
+	AppStatusPublished  AppStatus = "published"
+	AppStatusDisabled   AppStatus = "disabled"
+)
+
+type AppMemberRole string
+
+const (
+	AppRoleOwner      AppMemberRole = "owner"
+	AppRoleMaintainer AppMemberRole = "maintainer"
+	AppRoleViewer     AppMemberRole = "viewer"
+)
+
 type Application struct {
 	ID          string    `json:"id"`
 	WorkspaceID string    `json:"workspace_id"`
@@ -113,7 +106,12 @@ type Application struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 }
 
-// ApplicationMember tracks application-level ownership and collaborator access.
+type ApplicationFilter struct {
+	OwnerID     string
+	Environment string
+	Status      AppStatus
+}
+
 type ApplicationMember struct {
 	ApplicationID string        `json:"application_id"`
 	DeveloperID   string        `json:"developer_id"`
@@ -121,24 +119,17 @@ type ApplicationMember struct {
 	AddedAt       time.Time     `json:"added_at"`
 }
 
-// ApplicationVersion stores an immutable configuration and manifest snapshot.
+// ApplicationVersion stores immutable configuration and capability snapshots upon publication.
 type ApplicationVersion struct {
-	ID              string                    `json:"id"`
-	ApplicationID   string                    `json:"application_id"`
-	VersionNumber   int                       `json:"version_number"`
-	SemanticVersion string                    `json:"semantic_version"`
-	SchemaVersion   string                    `json:"schema_version"`
-	ManifestYAML    string                    `json:"manifest_yaml,omitempty"`
-	Discovery       manifest.DiscoverySpec    `json:"discovery"`
-	Interfaces      []manifest.InterfaceSpec  `json:"interfaces"`
-	Capabilities    []manifest.CapabilitySpec `json:"capabilities"`
-	CreatedBy       string                    `json:"created_by"`
-	CreatedAt       time.Time                 `json:"created_at"`
-}
-
-// ApplicationFilter defines optional query parameters for listing tenant applications.
-type ApplicationFilter struct {
-	OwnerID     string    // When set, returns only apps where OwnerID has role 'owner'
-	Environment string    // Optional filter: development, staging, production
-	Status      AppStatus // Optional filter: draft, configured, published, disabled
+	ID              string         `json:"id"`
+	ApplicationID   string         `json:"application_id"`
+	VersionNumber   int            `json:"version_number"`
+	SemanticVersion string         `json:"semantic_version"`
+	SchemaVersion   string         `json:"schema_version"`
+	ManifestYAML    string         `json:"manifest_yaml,omitempty"`
+	Discovery       map[string]any `json:"discovery,omitempty"`
+	Interfaces      []any          `json:"interfaces,omitempty"`
+	Capabilities    []any          `json:"capabilities,omitempty"`
+	CreatedBy       string         `json:"created_by"`
+	CreatedAt       time.Time      `json:"created_at"`
 }

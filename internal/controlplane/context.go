@@ -13,7 +13,7 @@ type TenantContext struct {
 	WorkspaceID string
 	Developer   Developer
 	Workspace   Workspace
-	Role        MemberRole
+	Role        WorkspaceRole
 	Quotas      TenantQuotas
 }
 

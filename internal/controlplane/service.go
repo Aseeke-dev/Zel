@@ -10,27 +10,11 @@ import (
 	"regexp"
 	"strings"
 	"time"
-
-	"zel/pkg/manifest"
 )
 
 var slugRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`)
 
-// ManifestValidationError wraps pkg/manifest.ValidationError as an ErrInvalidInput
-// so HTTP handlers return 400 Bad Request alongside field-level diagnostic details.
-type ManifestValidationError struct {
-	Validation *manifest.ValidationError
-}
-
-func (e *ManifestValidationError) Error() string {
-	return e.Validation.Error()
-}
-
-func (e *ManifestValidationError) Unwrap() error {
-	return ErrInvalidInput
-}
-
-// Service coordinates domain rules, quotas, manifest parsing, and repository persistence.
+// Service coordinates tenant isolation, quotas, application lifecycle, and capability versioning.
 type Service struct {
 	repo Repository
 }
@@ -214,7 +198,7 @@ func (s *Service) DeleteCurrentWorkspace(ctx context.Context, workspaceID, devel
 	return s.repo.DeleteWorkspaceCascade(ctx, workspaceID)
 }
 
-// --- Applications CRUD ---
+// --- Applications CRUD & Interoperability Lifecycle ---
 
 type CreateApplicationInput struct {
 	Name        string `json:"name"`
@@ -230,7 +214,7 @@ func (s *Service) CreateApplication(ctx context.Context, workspaceID, developerI
 
 	env := strings.ToLower(strings.TrimSpace(in.Environment))
 	if env == "" {
-		env = "development"
+		env = "production"
 	}
 	if env != "development" && env != "staging" && env != "production" {
 		return Application{}, fmt.Errorf("%w: environment must be development, staging, or production", ErrInvalidInput)
@@ -340,116 +324,11 @@ func (s *Service) DeleteApplication(ctx context.Context, workspaceID, developerI
 	return s.repo.DeleteApplication(ctx, workspaceID, developerID, appID)
 }
 
-// --- Descriptor Engine & Lifecycle State Machine (Week 3) ---
-
-// RegisterDescriptorResult bundles the newly created immutable version, the normalized
-// manifest, and the updated application lifecycle state.
-type RegisterDescriptorResult struct {
-	Application Application        `json:"application"`
-	Version     ApplicationVersion `json:"version"`
-	Manifest    manifest.Manifest  `json:"manifest"`
-}
-
-// DescriptorView returns a stored immutable descriptor version.
-type DescriptorView struct {
-	ApplicationID string             `json:"application_id"`
-	Version       ApplicationVersion `json:"version"`
-	Manifest      *manifest.Manifest `json:"manifest,omitempty"`
-	ManifestYAML  string             `json:"manifest_yaml"`
-}
-
-// LifecycleStateView exposes an application's current state and permitted next transitions.
 type LifecycleStateView struct {
 	ApplicationID     string      `json:"application_id"`
 	Status            AppStatus   `json:"status"`
 	AllowedNextStates []AppStatus `json:"allowed_next_states"`
 	UpdatedAt         time.Time   `json:"updated_at"`
-}
-
-// ValidateManifest parses and validates raw agent.yaml bytes without persisting state.
-func (s *Service) ValidateManifest(rawYAML []byte) (manifest.Manifest, error) {
-	m, err := manifest.ParseAndValidate(rawYAML)
-	if err != nil {
-		var valErr *manifest.ValidationError
-		if errors.As(err, &valErr) {
-			return manifest.Manifest{}, &ManifestValidationError{Validation: valErr}
-		}
-		return manifest.Manifest{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
-	}
-	return m, nil
-}
-
-// ValidateApplicationManifest verifies caller access to appID and dry-run validates agent.yaml.
-func (s *Service) ValidateApplicationManifest(ctx context.Context, workspaceID, developerID, appID string, rawYAML []byte) (manifest.Manifest, error) {
-	if _, err := s.repo.GetApplication(ctx, workspaceID, developerID, appID); err != nil {
-		return manifest.Manifest{}, err
-	}
-	return s.ValidateManifest(rawYAML)
-}
-
-// RegisterDescriptor validates agent.yaml, creates a new immutable version without overwriting
-// prior versions, and transitions the app to 'configured'.
-func (s *Service) RegisterDescriptor(ctx context.Context, workspaceID, developerID, appID string, rawYAML []byte) (RegisterDescriptorResult, error) {
-	m, err := s.ValidateManifest(rawYAML)
-	if err != nil {
-		return RegisterDescriptorResult{}, err
-	}
-
-	verID, err := NewID("ver")
-	if err != nil {
-		return RegisterDescriptorResult{}, err
-	}
-
-	now := time.Now().UTC()
-	ver := ApplicationVersion{
-		ID:              verID,
-		ApplicationID:   appID,
-		SemanticVersion: m.Application.Version,
-		SchemaVersion:   m.APIVersion,
-		ManifestYAML:    string(rawYAML),
-		Discovery:       m.Discovery,
-		Interfaces:      m.Interfaces,
-		Capabilities:    m.Capabilities,
-		CreatedBy:       developerID,
-		CreatedAt:       now,
-	}
-
-	createdVer, updatedApp, err := s.repo.RegisterDescriptor(ctx, workspaceID, developerID, ver)
-	if err != nil {
-		return RegisterDescriptorResult{}, err
-	}
-
-	return RegisterDescriptorResult{
-		Application: updatedApp,
-		Version:     createdVer,
-		Manifest:    m,
-	}, nil
-}
-
-// GetDescriptor retrieves either a specific version (when versionID != "") or the latest version.
-func (s *Service) GetDescriptor(ctx context.Context, workspaceID, developerID, appID, versionID string) (DescriptorView, error) {
-	var ver ApplicationVersion
-	var err error
-	if versionID == "" {
-		ver, err = s.repo.GetLatestApplicationVersion(ctx, workspaceID, developerID, appID)
-	} else {
-		ver, err = s.repo.GetApplicationVersion(ctx, workspaceID, developerID, appID, versionID)
-	}
-	if err != nil {
-		return DescriptorView{}, err
-	}
-
-	view := DescriptorView{
-		ApplicationID: appID,
-		Version:       ver,
-		ManifestYAML:  ver.ManifestYAML,
-	}
-	if ver.ManifestYAML != "" {
-		if parsed, parseErr := manifest.ParseAndValidate([]byte(ver.ManifestYAML)); parseErr == nil {
-			view.Manifest = &parsed
-		}
-	}
-	return view, nil
 }
 
 func (s *Service) GetLifecycleState(ctx context.Context, workspaceID, developerID, appID string) (LifecycleStateView, error) {
@@ -519,7 +398,7 @@ func (s *Service) RemoveApplicationMember(ctx context.Context, workspaceID, acto
 	return s.repo.RemoveApplicationMember(ctx, workspaceID, actorDeveloperID, appID, targetDeveloperID)
 }
 
-// --- Application Versions & Components ---
+// --- Application Version Snapshots ---
 
 type CreateVersionInput struct {
 	SemanticVersion string `json:"semantic_version"`
@@ -530,11 +409,11 @@ type CreateVersionInput struct {
 func (s *Service) CreateApplicationVersion(ctx context.Context, workspaceID, developerID, appID string, in CreateVersionInput) (ApplicationVersion, error) {
 	semVer := strings.TrimSpace(in.SemanticVersion)
 	if semVer == "" {
-		semVer = "0.1.0"
+		semVer = "1.0.0"
 	}
 	schemaVer := strings.TrimSpace(in.SchemaVersion)
 	if schemaVer == "" {
-		schemaVer = manifest.APIVersionZelV1
+		schemaVer = "zel.dev/v1"
 	}
 
 	verID, err := NewID("ver")
@@ -548,8 +427,9 @@ func (s *Service) CreateApplicationVersion(ctx context.Context, workspaceID, dev
 		SemanticVersion: semVer,
 		SchemaVersion:   schemaVer,
 		ManifestYAML:    in.ManifestYAML,
-		Interfaces:      []manifest.InterfaceSpec{},
-		Capabilities:    []manifest.CapabilitySpec{},
+		Discovery:       map[string]any{},
+		Interfaces:      []any{},
+		Capabilities:    []any{},
 		CreatedBy:       developerID,
 		CreatedAt:       time.Now().UTC(),
 	}

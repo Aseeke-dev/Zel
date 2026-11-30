@@ -8,8 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"zel/pkg/manifest"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -553,14 +551,18 @@ func (s *PostgresStore) RemoveApplicationMember(ctx context.Context, workspaceID
 	return tx.Commit(ctx)
 }
 
-func marshalVersionMetadata(v ApplicationVersion) (discBytes, ifaceBytes, capBytes []byte, err error) {
-	discBytes, err = json.Marshal(v.Discovery)
+func marshalVersionJSON(v ApplicationVersion) (discBytes, ifaceBytes, capBytes []byte, err error) {
+	disc := v.Discovery
+	if disc == nil {
+		disc = map[string]any{}
+	}
+	discBytes, err = json.Marshal(disc)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("marshal discovery: %w", err)
 	}
 	ifaces := v.Interfaces
 	if ifaces == nil {
-		ifaces = []manifest.InterfaceSpec{}
+		ifaces = []any{}
 	}
 	ifaceBytes, err = json.Marshal(ifaces)
 	if err != nil {
@@ -568,7 +570,7 @@ func marshalVersionMetadata(v ApplicationVersion) (discBytes, ifaceBytes, capByt
 	}
 	caps := v.Capabilities
 	if caps == nil {
-		caps = []manifest.CapabilitySpec{}
+		caps = []any{}
 	}
 	capBytes, err = json.Marshal(caps)
 	if err != nil {
@@ -577,94 +579,26 @@ func marshalVersionMetadata(v ApplicationVersion) (discBytes, ifaceBytes, capByt
 	return discBytes, ifaceBytes, capBytes, nil
 }
 
-func unmarshalVersionMetadata(discRaw, ifaceRaw, capRaw []byte, v *ApplicationVersion) error {
+func unmarshalVersionJSON(discRaw, ifaceRaw, capRaw []byte, v *ApplicationVersion) error {
+	v.Discovery = map[string]any{}
 	if len(discRaw) > 0 {
 		if err := json.Unmarshal(discRaw, &v.Discovery); err != nil {
 			return fmt.Errorf("unmarshal discovery: %w", err)
 		}
 	}
-	v.Interfaces = []manifest.InterfaceSpec{}
+	v.Interfaces = []any{}
 	if len(ifaceRaw) > 0 {
 		if err := json.Unmarshal(ifaceRaw, &v.Interfaces); err != nil {
 			return fmt.Errorf("unmarshal interfaces: %w", err)
 		}
 	}
-	v.Capabilities = []manifest.CapabilitySpec{}
+	v.Capabilities = []any{}
 	if len(capRaw) > 0 {
 		if err := json.Unmarshal(capRaw, &v.Capabilities); err != nil {
 			return fmt.Errorf("unmarshal capabilities: %w", err)
 		}
 	}
 	return nil
-}
-
-func (s *PostgresStore) RegisterDescriptor(
-	ctx context.Context,
-	workspaceID, developerID string,
-	version ApplicationVersion,
-) (ApplicationVersion, Application, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return ApplicationVersion{}, Application{}, fmt.Errorf("begin register descriptor tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	app, err := lockAppForMutation(ctx, tx, workspaceID, developerID, version.ApplicationID, AppRoleOwner, AppRoleMaintainer)
-	if err != nil {
-		return ApplicationVersion{}, Application{}, err
-	}
-
-	if err := ValidateTransition(app.Status, AppStatusConfigured); err != nil {
-		return ApplicationVersion{}, Application{}, err
-	}
-
-	var nextVersion int
-	err = tx.QueryRow(ctx, `
-		SELECT COALESCE(MAX(version_number), 0) + 1
-		FROM application_versions
-		WHERE application_id = $1
-	`, version.ApplicationID).Scan(&nextVersion)
-	if err != nil {
-		return ApplicationVersion{}, Application{}, mapDBError(err)
-	}
-	version.VersionNumber = nextVersion
-
-	discBytes, ifaceBytes, capBytes, err := marshalVersionMetadata(version)
-	if err != nil {
-		return ApplicationVersion{}, Application{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
-	}
-
-	_, err = tx.Exec(ctx, `
-		INSERT INTO application_versions (
-			id, application_id, version_number, semantic_version, schema_version,
-			manifest_yaml, discovery, interfaces, capabilities, created_by, created_at
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-	`,
-		version.ID, version.ApplicationID, version.VersionNumber, version.SemanticVersion, version.SchemaVersion,
-		version.ManifestYAML, discBytes, ifaceBytes, capBytes, version.CreatedBy, version.CreatedAt,
-	)
-	if err != nil {
-		return ApplicationVersion{}, Application{}, mapDBError(err)
-	}
-
-	app.Status = AppStatusConfigured
-	app.UpdatedAt = version.CreatedAt
-
-	_, err = tx.Exec(ctx, `
-		UPDATE applications
-		SET status = $1, updated_at = $2
-		WHERE id = $3 AND workspace_id = $4
-	`, app.Status, app.UpdatedAt, app.ID, workspaceID)
-	if err != nil {
-		return ApplicationVersion{}, Application{}, mapDBError(err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return ApplicationVersion{}, Application{}, fmt.Errorf("commit register descriptor tx: %w", err)
-	}
-
-	return version, app, nil
 }
 
 func (s *PostgresStore) CreateApplicationVersion(ctx context.Context, workspaceID, developerID string, version ApplicationVersion) (ApplicationVersion, error) {
@@ -689,7 +623,7 @@ func (s *PostgresStore) CreateApplicationVersion(ctx context.Context, workspaceI
 	}
 
 	version.VersionNumber = nextVersion
-	discBytes, ifaceBytes, capBytes, err := marshalVersionMetadata(version)
+	discBytes, ifaceBytes, capBytes, err := marshalVersionJSON(version)
 	if err != nil {
 		return ApplicationVersion{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
@@ -731,7 +665,7 @@ func (s *PostgresStore) GetApplicationVersion(ctx context.Context, workspaceID, 
 	if err != nil {
 		return ApplicationVersion{}, mapDBError(err)
 	}
-	if err := unmarshalVersionMetadata(discRaw, ifaceRaw, capRaw, &v); err != nil {
+	if err := unmarshalVersionJSON(discRaw, ifaceRaw, capRaw, &v); err != nil {
 		return ApplicationVersion{}, err
 	}
 	return v, nil
@@ -756,7 +690,7 @@ func (s *PostgresStore) GetLatestApplicationVersion(ctx context.Context, workspa
 	if err != nil {
 		return ApplicationVersion{}, mapDBError(err)
 	}
-	if err := unmarshalVersionMetadata(discRaw, ifaceRaw, capRaw, &v); err != nil {
+	if err := unmarshalVersionJSON(discRaw, ifaceRaw, capRaw, &v); err != nil {
 		return ApplicationVersion{}, err
 	}
 	return v, nil
@@ -789,7 +723,7 @@ func (s *PostgresStore) ListApplicationVersions(ctx context.Context, workspaceID
 		); err != nil {
 			return nil, mapDBError(err)
 		}
-		if err := unmarshalVersionMetadata(discRaw, ifaceRaw, capRaw, &v); err != nil {
+		if err := unmarshalVersionJSON(discRaw, ifaceRaw, capRaw, &v); err != nil {
 			return nil, err
 		}
 		versions = append(versions, v)
