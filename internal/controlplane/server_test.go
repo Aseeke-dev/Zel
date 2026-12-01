@@ -14,13 +14,24 @@ import (
 	"zel/internal/controlplane"
 	"zel/internal/database"
 	"zel/internal/middleware"
+	"zel/internal/netguard"
+	"zel/internal/vault"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const defaultTestDatabaseURL = "postgres://zel:zel_dev_password@localhost:5434/zel_test?sslmode=disable"
+const testEncryptionKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func setupTestServer(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
+	return setupTestServerWithOptions(t, false, netguard.Options{})
+}
+
+func setupTestServerWithVault(t *testing.T, netOpts netguard.Options) (*httptest.Server, *pgxpool.Pool) {
+	return setupTestServerWithOptions(t, true, netOpts)
+}
+
+func setupTestServerWithOptions(t *testing.T, withVault bool, netOpts netguard.Options) (*httptest.Server, *pgxpool.Pool) {
 	t.Helper()
 
 	ctx := context.Background()
@@ -56,6 +67,13 @@ func setupTestServer(t *testing.T) (*httptest.Server, *pgxpool.Pool) {
 
 	store := controlplane.NewPostgresStore(pool)
 	svc := controlplane.NewService(store)
+	if withVault {
+		cipher, err := vault.NewCipherFromEnv(testEncryptionKey)
+		if err != nil {
+			t.Fatalf("create test vault cipher: %v", err)
+		}
+		svc.ConfigureInteroperability(vault.NewService(pool, cipher), netOpts)
+	}
 	rateLimiter := middleware.NewTenantRateLimiter()
 
 	authMiddleware := middleware.TenantAuth(svc)

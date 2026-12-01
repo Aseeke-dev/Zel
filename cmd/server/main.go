@@ -7,12 +7,15 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"zel/internal/controlplane"
 	"zel/internal/database"
 	"zel/internal/middleware"
+	"zel/internal/netguard"
+	"zel/internal/vault"
 )
 
 const (
@@ -35,6 +38,17 @@ func main() {
 		port = defaultPort
 	}
 
+	cipher, err := vault.NewCipherFromEnv(os.Getenv("ZEL_ENCRYPTION_KEY"))
+	if err != nil {
+		logger.Error("invalid ZEL_ENCRYPTION_KEY", "error", err)
+		os.Exit(1)
+	}
+
+	netOpts := netguard.Options{
+		AllowHTTP:            strings.EqualFold(os.Getenv("ZEL_ALLOW_INSECURE_HTTP"), "true"),
+		AllowPrivateNetworks: strings.EqualFold(os.Getenv("ZEL_ALLOW_PRIVATE_NETWORKS"), "true"),
+	}
+
 	ctx := context.Background()
 	pool, err := database.ConnectPool(ctx, dbURL)
 	if err != nil {
@@ -51,6 +65,9 @@ func main() {
 
 	store := controlplane.NewPostgresStore(pool)
 	svc := controlplane.NewService(store)
+	vaultSvc := vault.NewService(pool, cipher)
+	svc.ConfigureInteroperability(vaultSvc, netOpts)
+
 	rateLimiter := middleware.NewTenantRateLimiter()
 
 	authMiddleware := middleware.TenantAuth(svc)

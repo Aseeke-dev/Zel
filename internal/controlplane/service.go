@@ -10,13 +10,18 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"zel/internal/netguard"
+	"zel/internal/vault"
 )
 
 var slugRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`)
 
 // Service coordinates tenant isolation, quotas, application lifecycle, and capability versioning.
 type Service struct {
-	repo Repository
+	repo    Repository
+	vault   *vault.Service
+	netOpts netguard.Options
 }
 
 // NewService constructs a control plane Service backed by Repository.
