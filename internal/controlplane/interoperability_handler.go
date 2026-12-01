@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"zel/internal/capability"
+	"zel/internal/importer/mcp"
 	"zel/internal/importer/openapi"
 	"zel/internal/netguard"
 	"zel/internal/vault"
@@ -28,6 +29,10 @@ func (h *Handler) registerInteroperabilityRoutes(mux *http.ServeMux, protect fun
 	// OpenAPI 3.x ingestion & capability catalogue
 	mux.Handle("POST /v1/applications/{id}/import/openapi", protect(http.HandlerFunc(h.handleImportOpenAPI)))
 	mux.Handle("GET /v1/applications/{id}/capabilities", protect(http.HandlerFunc(h.handleListCapabilities)))
+
+	// MCP ingestion and connection health checks
+	mux.Handle("POST /v1/applications/{id}/import/mcp", protect(http.HandlerFunc(h.handleImportMCP)))
+	mux.Handle("POST /v1/applications/{id}/connection/check", protect(http.HandlerFunc(h.handleCheckConnection)))
 }
 
 func writeInteroperabilityError(w http.ResponseWriter, r *http.Request, err error) {
@@ -44,6 +49,15 @@ func writeInteroperabilityError(w http.ResponseWriter, r *http.Request, err erro
 		writeError(w, r, fmt.Errorf("%w: %v", ErrConflict, err))
 	case errors.Is(err, capability.ErrInvalidCapability), errors.Is(err, capability.ErrInvalidSchema):
 		writeError(w, r, fmt.Errorf("%w: %v", ErrInvalidInput, err))
+	case errors.Is(err, mcp.ErrInvalidMCPServer):
+		writeError(w, r, fmt.Errorf("%w: %v", ErrInvalidInput, err))
+	case errors.Is(err, ErrUpstreamFailure):
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error": map[string]any{
+				"code":    "upstream_error",
+				"message": err.Error(),
+			},
+		})
 	default:
 		writeError(w, r, err)
 	}
@@ -200,4 +214,44 @@ func (h *Handler) handleListCapabilities(w http.ResponseWriter, r *http.Request)
 		"capabilities": caps,
 		"count":        len(caps),
 	})
+}
+
+// POST /v1/applications/{id}/import/mcp
+func (h *Handler) handleImportMCP(w http.ResponseWriter, r *http.Request) {
+	tc, ok := TenantFromContext(r.Context())
+	if !ok {
+		writeError(w, r, ErrUnauthorized)
+		return
+	}
+
+	var in ImportMCPRequest
+	if r.ContentLength != 0 {
+		if err := decodeStrictJSON(r, &in); err != nil {
+			writeError(w, r, err)
+			return
+		}
+	}
+
+	res, err := h.svc.ImportMCP(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"), in)
+	if err != nil {
+		writeInteroperabilityError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// POST /v1/applications/{id}/connection/check
+func (h *Handler) handleCheckConnection(w http.ResponseWriter, r *http.Request) {
+	tc, ok := TenantFromContext(r.Context())
+	if !ok {
+		writeError(w, r, ErrUnauthorized)
+		return
+	}
+
+	res, err := h.svc.CheckConnection(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"))
+	if err != nil {
+		writeInteroperabilityError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
