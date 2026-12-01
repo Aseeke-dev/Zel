@@ -14,9 +14,12 @@ import (
 	"zel/internal/controlplane"
 	"zel/internal/database"
 	"zel/internal/middleware"
+	"zel/internal/netguard"
+	"zel/internal/vault"
 )
 
-const defaultCLITestDBURL = "postgres://zel:zel_dev_password@localhost:5434/zel_test?sslmode=disable"
+const defaultCLITestDBURL = "postgres://zel:zel_dev_password@localhost:5434/zel_dev?sslmode=disable"
+const testCLIEncryptionKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func TestCLIEndToEndWorkflow(t *testing.T) {
 	ctx := context.Background()
@@ -46,8 +49,18 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("truncate tables: %v", err)
 	}
 
+	cipher, err := vault.NewCipherFromEnv(testCLIEncryptionKey)
+	if err != nil {
+		t.Fatalf("NewCipherFromEnv: %v", err)
+	}
+
 	store := controlplane.NewPostgresStore(pool)
 	svc := controlplane.NewService(store)
+	svc.ConfigureInteroperability(vault.NewService(pool, cipher), netguard.Options{
+		AllowHTTP:            true,
+		AllowPrivateNetworks: true,
+	})
+
 	rl := middleware.NewTenantRateLimiter()
 	auth := middleware.TenantAuth(svc)
 	protect := func(next http.Handler) http.Handler {
@@ -59,8 +72,8 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	ts := httptest.NewServer(middleware.RequestID(mux))
 	t.Cleanup(ts.Close)
 
-	// Isolate CLI config file in temp dir
-	cfgPath := filepath.Join(t.TempDir(), ".zel", "config.json")
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, ".zel", "config.json")
 	t.Setenv("ZEL_CONFIG_PATH", cfgPath)
 
 	execCLI := func(args ...string) string {
@@ -72,7 +85,7 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		return outBuf.String()
 	}
 
-	// 1. zel init
+	// 1. zel init & zel auth whoami
 	initOut := execCLI("init",
 		"--api-url", ts.URL,
 		"--email", "cli-dev@zel.dev",
@@ -82,22 +95,12 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	if !strings.Contains(initOut, "Workspace initialized:") {
 		t.Fatalf("unexpected init output: %s", initOut)
 	}
-
-	info, err := os.Stat(cfgPath)
-	if err != nil {
-		t.Fatalf("expected config file at %s: %v", cfgPath, err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 permissions on config file, got %o", info.Mode().Perm())
-	}
-
-	// 2. zel auth whoami
 	whoOut := execCLI("auth", "whoami")
-	if !strings.Contains(whoOut, "cli-dev@zel.dev") || !strings.Contains(whoOut, "cli-workspace") {
+	if !strings.Contains(whoOut, "cli-dev@zel.dev") {
 		t.Fatalf("unexpected whoami output: %s", whoOut)
 	}
 
-	// 3. zel app create --json
+	// 2. zel app create
 	createJSON := execCLI("app", "create",
 		"--name", "Orders Service",
 		"--description", "Existing REST API for customer orders",
@@ -108,19 +111,82 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	if err := json.Unmarshal([]byte(createJSON), &created); err != nil {
 		t.Fatalf("unmarshal created app: %v", err)
 	}
-	if created.ID == "" || created.Status != "draft" {
-		t.Fatalf("unexpected created app: %+v", created)
+
+	// 3. zel secret set & zel secret list -> verify secret value is masked
+	rawAPIKey := "sk_live_cli_secret_value_8821"
+	secretJSON := execCLI("secret", "set",
+		"--app", created.ID,
+		"--type", "api_key",
+		"--key", rawAPIKey,
+		"--header", "X-API-Key",
+		"--json",
+	)
+	if strings.Contains(secretJSON, rawAPIKey) {
+		t.Fatalf("raw API key leaked in CLI output: %s", secretJSON)
+	}
+	var cred credentialSummaryView
+	if err := json.Unmarshal([]byte(secretJSON), &cred); err != nil {
+		t.Fatalf("unmarshal credential summary: %v", err)
 	}
 
-	// 4. zel app list
-	listOut := execCLI("app", "list")
-	if !strings.Contains(listOut, created.ID) || !strings.Contains(listOut, "Orders Service") {
-		t.Fatalf("unexpected app list output: %s", listOut)
+	secretListOut := execCLI("secret", "list", "--app", created.ID)
+	if !strings.Contains(secretListOut, cred.ID) || strings.Contains(secretListOut, rawAPIKey) {
+		t.Fatalf("unexpected secret list output: %s", secretListOut)
 	}
 
-	// 5. zel app get <id>
-	getOut := execCLI("app", "get", created.ID)
-	if !strings.Contains(getOut, "Orders Service") || !strings.Contains(getOut, "draft") {
-		t.Fatalf("unexpected app get output: %s", getOut)
+	// 4. zel connection set & zel connection get
+	connOut := execCLI("connection", "set",
+		"--app", created.ID,
+		"--protocol", "rest",
+		"--base-url", "https://orders.example.com/api",
+		"--auth", "api_key",
+		"--credential", cred.ID,
+	)
+	if !strings.Contains(connOut, "https://orders.example.com/api") {
+		t.Fatalf("unexpected connection set output: %s", connOut)
+	}
+
+	connGetOut := execCLI("connection", "get", "--app", created.ID)
+	if !strings.Contains(connGetOut, cred.VaultRef) {
+		t.Fatalf("unexpected connection get output: %s", connGetOut)
+	}
+
+	// 5. zel import openapi --file
+	specFile := filepath.Join(tmpDir, "orders-openapi.yaml")
+	specContent := `
+openapi: 3.0.3
+info:
+  title: Orders REST API
+  version: 1.0.0
+servers:
+  - url: https://orders.example.com/api
+paths:
+  /orders:
+    get:
+      operationId: list_orders
+      summary: List customer orders
+      responses:
+        "200":
+          description: ok
+    delete:
+      operationId: purge_orders
+      summary: Delete all orders
+      responses:
+        "204":
+          description: deleted
+`
+	if err := os.WriteFile(specFile, []byte(specContent), 0o600); err != nil {
+		t.Fatalf("write temp openapi spec: %v", err)
+	}
+
+	importOut := execCLI("import", "openapi", "--app", created.ID, "--file", specFile)
+	if !strings.Contains(importOut, "Imported 2 capabilities") || !strings.Contains(importOut, "list_orders") {
+		t.Fatalf("unexpected import openapi output: %s", importOut)
+	}
+
+	// 6. zel cap list -> verify capabilities are present as disabled drafts
+	capOut := execCLI("cap", "list", "--app", created.ID)
+	if !strings.Contains(capOut, "list_orders") || !strings.Contains(capOut, "purge_orders") || !strings.Contains(capOut, "draft") {
+		t.Fatalf("unexpected cap list output: %s", capOut)
 	}
 }

@@ -123,5 +123,4 @@ paths:
 	}
 }
 
-// Control Plane Connection, Credential & OpenAPI Import Endpoints
 // CLI Commands (`zel secret`, `zel connection`, `zel import openapi`) & End-to-End Verification

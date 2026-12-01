@@ -45,6 +45,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runAuth(ctx, args[1:], stdout, stderr)
 	case "app":
 		return runApp(ctx, args[1:], stdout, stderr)
+	case "secret":
+		return runSecret(ctx, args[1:], stdout, stderr)
+	case "connection":
+		return runConnection(ctx, args[1:], stdout, stderr)
+	case "import":
+		return runImport(ctx, args[1:], stdout, stderr)
+	case "cap":
+		return runCap(ctx, args[1:], stdout, stderr)
 	default:
 		printRootUsage(stderr)
 		return fmt.Errorf("unknown command %q", args[0])
@@ -60,9 +68,11 @@ Usage:
 Core Commands:
   init              Create a workspace and save API credentials to ~/.zel/config.json
   auth whoami       Display the currently authenticated developer and workspace
-  app create        Register a new business application in draft status
-  app list          List registered applications in the current workspace
-  app get <app_id>  Inspect details for a single application
+  app               Manage registered business applications (create, list, get)
+  secret            Store, list, rotate, and revoke encrypted upstream credentials
+  connection        Configure and inspect upstream REST or MCP endpoints
+  import            Import OpenAPI 3.x specifications (import openapi --file|--url)
+  cap               Inspect discovered canonical capabilities (cap list)
   version           Print CLI version`)
 }
 

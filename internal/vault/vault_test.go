@@ -2,7 +2,11 @@ package vault_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -22,9 +26,37 @@ func TestVaultStoreRotateResolveAndRevoke(t *testing.T) {
 		dbURL = defaultVaultTestDBURL
 	}
 
-	pool, err := database.ConnectPool(ctx, dbURL)
+	adminPool, err := database.ConnectPool(ctx, dbURL)
 	if err != nil {
 		t.Fatalf("connect test postgres: %v", err)
+	}
+	t.Cleanup(adminPool.Close)
+
+	schemaBytes := make([]byte, 8)
+	if _, err := rand.Read(schemaBytes); err != nil {
+		t.Fatalf("generate temporary schema name: %v", err)
+	}
+	schemaName := "vault_test_" + hex.EncodeToString(schemaBytes)
+	if _, err := adminPool.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", schemaName)); err != nil {
+		t.Fatalf("create temporary schema: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := adminPool.Exec(context.Background(), fmt.Sprintf("DROP SCHEMA %s CASCADE", schemaName)); err != nil {
+			t.Errorf("drop temporary schema: %v", err)
+		}
+	})
+
+	testURL, err := url.Parse(dbURL)
+	if err != nil {
+		t.Fatalf("parse test postgres URL: %v", err)
+	}
+	query := testURL.Query()
+	query.Set("search_path", schemaName)
+	testURL.RawQuery = query.Encode()
+
+	pool, err := database.ConnectPool(ctx, testURL.String())
+	if err != nil {
+		t.Fatalf("connect isolated test postgres: %v", err)
 	}
 	t.Cleanup(pool.Close)
 

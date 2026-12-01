@@ -1,0 +1,194 @@
+openapi: 3.0.3
+info:
+  title: Hotel Booking API
+  version: 1.0.0
+  description: REST API for searching hotels and managing guest reservations.
+
+servers:
+  - url: https://api.example.com/v1
+
+security:
+  - ApiKeyAuth: []
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+
+  schemas:
+    Hotel:
+      type: object
+      required:
+        - id
+        - name
+        - city
+        - nightly_rate_usd
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        city:
+          type: string
+        nightly_rate_usd:
+          type: number
+
+    HotelSearchResponse:
+      type: object
+      properties:
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/Hotel"
+        total:
+          type: integer
+
+    CreateBookingRequest:
+      type: object
+      required:
+        - hotel_id
+        - guest_name
+        - guest_email
+        - check_in
+        - nights
+      properties:
+        hotel_id:
+          type: string
+          description: Target hotel identifier
+        guest_name:
+          type: string
+          description: Full name of the primary guest
+        guest_email:
+          type: string
+          format: email
+          description: Confirmation email address
+        check_in:
+          type: string
+          format: date
+          description: Check-in date (YYYY-MM-DD)
+        nights:
+          type: integer
+          minimum: 1
+          default: 1
+
+    UpdateBookingRequest:
+      type: object
+      properties:
+        nights:
+          type: integer
+          minimum: 1
+        special_requests:
+          type: string
+
+    Booking:
+      type: object
+      properties:
+        booking_id:
+          type: string
+        hotel_id:
+          type: string
+        guest_name:
+          type: string
+        status:
+          type: string
+          enum: [confirmed, cancelled]
+
+paths:
+  /hotels/search:
+    get:
+      operationId: search_hotels
+      summary: Search available hotels
+      description: Queries inventory by city and check-in date.
+      parameters:
+        - name: city
+          in: query
+          required: true
+          description: City name to search
+          schema:
+            type: string
+        - name: check_in
+          in: query
+          required: true
+          description: Check-in date (YYYY-MM-DD)
+          schema:
+            type: string
+            format: date
+        - name: max_price
+          in: query
+          required: false
+          description: Maximum nightly rate in USD
+          schema:
+            type: number
+      responses:
+        "200":
+          description: List of matching hotels
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HotelSearchResponse"
+
+  /bookings:
+    post:
+      operationId: create_booking
+      summary: Create a hotel reservation
+      description: Books a room for a guest and returns the reservation record.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBookingRequest"
+      responses:
+        "201":
+          description: Reservation created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+
+  /bookings/{booking_id}:
+    parameters:
+      - name: booking_id
+        in: path
+        required: true
+        description: Unique reservation ID
+        schema:
+          type: string
+
+    get:
+      operationId: get_booking
+      summary: Retrieve reservation details
+      responses:
+        "200":
+          description: Reservation details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+
+    patch:
+      operationId: update_booking
+      summary: Modify an existing reservation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateBookingRequest"
+      responses:
+        "200":
+          description: Updated reservation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Booking"
+
+    delete:
+      operationId: cancel_booking
+      summary: Cancel and delete a reservation
+      description: Permanently cancels an active reservation.
+      responses:
+        "204":
+          description: Reservation cancelled
