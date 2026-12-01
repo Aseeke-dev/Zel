@@ -70,8 +70,8 @@ Core Commands:
   auth whoami       Display the currently authenticated developer and workspace
   app               Manage registered business applications (create, list, get)
   secret            Store, list, rotate, and revoke encrypted upstream credentials
-  connection        Configure and inspect upstream REST or MCP endpoints
-  import            Import OpenAPI 3.x specifications (import openapi --file|--url)
+  connection        Configure, inspect, and health-check upstream endpoints (set, get, check)
+  import            Import OpenAPI 3.x specs or discover MCP servers (openapi, mcp)
   cap               Inspect discovered canonical capabilities (cap list)
   version           Print CLI version`)
 }

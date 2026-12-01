@@ -347,15 +347,17 @@ func runSecretRevoke(ctx context.Context, args []string, stdout, stderr io.Write
 
 func runConnection(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: zel connection <set|get> [flags]")
+		return errors.New("usage: zel connection <set|get|check> [flags]")
 	}
 	switch args[0] {
 	case "set":
 		return runConnectionSet(ctx, args[1:], stdout, stderr)
 	case "get":
 		return runConnectionGet(ctx, args[1:], stdout, stderr)
+	case "check":
+		return runConnectionCheck(ctx, args[1:], stdout, stderr)
 	default:
-		return fmt.Errorf("unknown connection subcommand %q (expected: set, get)", args[0])
+		return fmt.Errorf("unknown connection subcommand %q (expected: set, get, check)", args[0])
 	}
 }
 
@@ -460,13 +462,15 @@ func runConnectionGet(ctx context.Context, args []string, stdout, stderr io.Writ
 
 func runImport(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: zel import openapi --app <app_id> (--file <path> | --url <https://...>) [--json]")
+		return errors.New("usage: zel import <openapi|mcp> [flags]")
 	}
 	switch args[0] {
 	case "openapi":
 		return runImportOpenAPI(ctx, args[1:], stdout, stderr)
+	case "mcp":
+		return runImportMCP(ctx, args[1:], stdout, stderr)
 	default:
-		return fmt.Errorf("unknown import subcommand %q (expected: openapi)", args[0])
+		return fmt.Errorf("unknown import subcommand %q (expected: openapi, mcp)", args[0])
 	}
 }
 
@@ -619,4 +623,185 @@ func printCapabilitiesTable(w io.Writer, caps []capabilityDTO) {
 			c.ID, c.Name, target, c.RiskLevel, c.ConfirmationRequired, c.Enabled, c.Status)
 	}
 	_ = tw.Flush()
+}
+
+func runConnectionCheck(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("connection check", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	appID := fs.String("app", "", "Application ID (required)")
+	asJSON := fs.Bool("json", false, "Output raw JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*appID) == "" {
+		return errors.New("flag --app is required")
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	client := newAPIClient(cfg)
+
+	var res struct {
+		ApplicationID string `json:"application_id"`
+		ConnectionID  string `json:"connection_id"`
+		Protocol      string `json:"protocol"`
+		Transport     string `json:"transport"`
+		BaseURL       string `json:"base_url"`
+		Healthy       bool   `json:"healthy"`
+		HealthStatus  string `json:"health_status"`
+		LatencyMs     int64  `json:"latency_ms"`
+		ServerInfo    *struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"server_info,omitempty"`
+		ProtocolVersion      string `json:"protocol_version,omitempty"`
+		DiscoveredToolsCount *int   `json:"discovered_tools_count,omitempty"`
+		HTTPStatus           int    `json:"http_status,omitempty"`
+		Error                string `json:"error,omitempty"`
+		Hint                 string `json:"hint,omitempty"`
+	}
+
+	endpoint := "/v1/applications/" + url.PathEscape(*appID) + "/connection/check"
+	if err := client.do(ctx, http.MethodPost, endpoint, nil, nil, &res, true); err != nil {
+		return err
+	}
+
+	if *asJSON {
+		if err := printJSON(stdout, res); err != nil {
+			return err
+		}
+		if !res.Healthy {
+			return fmt.Errorf("connection health check failed: %s", res.Error)
+		}
+		return nil
+	}
+
+	statusLabel := strings.ToUpper(res.HealthStatus)
+	if statusLabel == "" {
+		if res.Healthy {
+			statusLabel = "HEALTHY"
+		} else {
+			statusLabel = "UNHEALTHY"
+		}
+	}
+
+	fmt.Fprintf(stdout, "Connection Check: %s (%dms)\n", statusLabel, res.LatencyMs)
+	fmt.Fprintf(stdout, "  Connection ID: %s\n", res.ConnectionID)
+	fmt.Fprintf(stdout, "  Protocol:      %s (%s)\n", res.Protocol, res.Transport)
+	fmt.Fprintf(stdout, "  Endpoint:      %s\n", res.BaseURL)
+	if res.ServerInfo != nil && res.ServerInfo.Name != "" {
+		if res.ServerInfo.Version != "" {
+			fmt.Fprintf(stdout, "  MCP Server:    %s (%s)\n", res.ServerInfo.Name, res.ServerInfo.Version)
+		} else {
+			fmt.Fprintf(stdout, "  MCP Server:    %s\n", res.ServerInfo.Name)
+		}
+	}
+	if res.ProtocolVersion != "" {
+		fmt.Fprintf(stdout, "  MCP Protocol:  %s\n", res.ProtocolVersion)
+	}
+	if res.DiscoveredToolsCount != nil {
+		fmt.Fprintf(stdout, "  Tools Found:   %d\n", *res.DiscoveredToolsCount)
+	}
+	if res.HTTPStatus > 0 {
+		fmt.Fprintf(stdout, "  HTTP Status:   %d\n", res.HTTPStatus)
+	}
+	if !res.Healthy {
+		if res.Error != "" {
+			fmt.Fprintf(stdout, "  Error:         %s\n", res.Error)
+		}
+		if res.Hint != "" {
+			fmt.Fprintf(stdout, "  Hint:          %s\n", res.Hint)
+		}
+		return fmt.Errorf("connection health check failed: %s", res.Error)
+	}
+	return nil
+}
+
+func runImportMCP(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("import mcp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	appID := fs.String("app", "", "Application ID (required)")
+	serverURL := fs.String("url", "", "Upstream MCP server URL (e.g., https://mcp.example.com/mcp)")
+	transport := fs.String("transport", "", "MCP transport: streamable-http or sse")
+	authType := fs.String("auth", "", "Optional authentication mode: none, api_key, bearer, basic, oauth2")
+	credID := fs.String("credential", "", "Optional Vault credential ID")
+	asJSON := fs.Bool("json", false, "Output raw JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*appID) == "" {
+		return errors.New("flag --app is required")
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	client := newAPIClient(cfg)
+
+	payload := map[string]any{}
+	if strings.TrimSpace(*serverURL) != "" {
+		payload["server_url"] = strings.TrimSpace(*serverURL)
+	}
+	if strings.TrimSpace(*transport) != "" {
+		payload["transport"] = strings.TrimSpace(*transport)
+	}
+	if strings.TrimSpace(*authType) != "" {
+		payload["auth_type"] = strings.ToLower(strings.TrimSpace(*authType))
+	}
+	if strings.TrimSpace(*credID) != "" {
+		payload["credential_id"] = strings.TrimSpace(*credID)
+	}
+
+	var res struct {
+		ApplicationID string            `json:"application_id"`
+		Connection    connectionViewDTO `json:"connection"`
+		ServerInfo    struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"server_info"`
+		ProtocolVersion string          `json:"protocol_version"`
+		Transport       string          `json:"transport"`
+		SessionID       string          `json:"session_id"`
+		LatencyMs       int64           `json:"latency_ms"`
+		ImportedCount   int             `json:"imported_count"`
+		Capabilities    []capabilityDTO `json:"capabilities"`
+		Warnings        []string        `json:"warnings"`
+	}
+
+	endpoint := "/v1/applications/" + url.PathEscape(*appID) + "/import/mcp"
+	if err := client.do(ctx, http.MethodPost, endpoint, nil, payload, &res, true); err != nil {
+		return err
+	}
+
+	if *asJSON {
+		return printJSON(stdout, res)
+	}
+
+	serverLabel := res.Connection.BaseURL
+	if res.ServerInfo.Name != "" {
+		serverLabel = res.ServerInfo.Name
+		if res.ServerInfo.Version != "" {
+			serverLabel += " v" + res.ServerInfo.Version
+		}
+	}
+
+	fmt.Fprintf(stdout, "Imported %d capabilities from MCP server %s (%s, %dms)\n", res.ImportedCount, serverLabel, res.Transport, res.LatencyMs)
+	fmt.Fprintf(stdout, "Endpoint: %s\n", res.Connection.BaseURL)
+	if res.ProtocolVersion != "" {
+		fmt.Fprintf(stdout, "Protocol: %s\n", res.ProtocolVersion)
+	}
+	for _, w := range res.Warnings {
+		fmt.Fprintf(stdout, "Warning:  %s\n", w)
+	}
+	fmt.Fprintln(stdout)
+	printCapabilitiesTable(stdout, res.Capabilities)
+	fmt.Fprintln(stdout, "\nAll imported MCP tools start as disabled drafts until reviewed and approved.")
+	return nil
 }
