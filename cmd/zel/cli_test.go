@@ -190,3 +190,161 @@ paths:
 		t.Fatalf("unexpected cap list output: %s", capOut)
 	}
 }
+
+func TestCLIMCPImportAndConnectionCheck(t *testing.T) {
+	ctx := context.Background()
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		dbURL = defaultCLITestDBURL
+	}
+
+	pool, err := database.ConnectPool(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("connect test postgres: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	if err := database.RunMigrations(ctx, pool); err != nil {
+		t.Fatalf("run migrations: %v", err)
+	}
+
+	_, err = pool.Exec(ctx, `
+		TRUNCATE TABLE
+			audit_events, capabilities, connections, credentials,
+			application_versions, application_members, applications,
+			api_keys, workspace_members, workspaces, developers
+		CASCADE
+	`)
+	if err != nil {
+		t.Fatalf("truncate tables: %v", err)
+	}
+
+	cipher, err := vault.NewCipherFromEnv(testCLIEncryptionKey)
+	if err != nil {
+		t.Fatalf("NewCipherFromEnv: %v", err)
+	}
+
+	store := controlplane.NewPostgresStore(pool)
+	svc := controlplane.NewService(store)
+	svc.ConfigureInteroperability(vault.NewService(pool, cipher), netguard.Options{
+		AllowHTTP:            true,
+		AllowPrivateNetworks: true,
+	})
+
+	rl := middleware.NewTenantRateLimiter()
+	auth := middleware.TenantAuth(svc)
+	protect := func(next http.Handler) http.Handler {
+		return auth(rl.Middleware(next))
+	}
+
+	mux := http.NewServeMux()
+	controlplane.NewHandler(svc, rl).RegisterRoutes(mux, protect)
+	ts := httptest.NewServer(middleware.RequestID(mux))
+	t.Cleanup(ts.Close)
+
+	// Mock upstream Streamable HTTP MCP server requiring a Bearer token
+	const upstreamBearer = "tok_mcp_cli_secret_4410"
+	mcpTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+upstreamBearer {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("unauthorized: " + r.Header.Get("Authorization")))
+			return
+		}
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		switch req.Method {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Mcp-Session-Id", "sess_cli_mcp_01")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"linear-mcp","version":"1.2.0"}}}`))
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"tools":[
+				{"name":"search_issues","description":"Search Linear issues","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
+				{"name":"delete_issue","description":"Delete a Linear issue","inputSchema":{"type":"object","properties":{"issue_id":{"type":"string"}},"required":["issue_id"]}}
+			]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(mcpTS.Close)
+
+	tmpDir := t.TempDir()
+	t.Setenv("ZEL_CONFIG_PATH", filepath.Join(tmpDir, ".zel", "config.json"))
+
+	execCLI := func(args ...string) string {
+		t.Helper()
+		var outBuf, errBuf bytes.Buffer
+		if err := run(args, &outBuf, &errBuf); err != nil {
+			t.Fatalf("zel %v failed: %v (stderr=%s)", args, err, errBuf.String())
+		}
+		return outBuf.String()
+	}
+
+	// 1. Initialize workspace and create an MCP application
+	execCLI("init",
+		"--api-url", ts.URL,
+		"--email", "mcp-cli@zel.dev",
+		"--name", "MCP CLI Dev",
+		"--workspace", "mcp-cli-ws",
+	)
+
+	createJSON := execCLI("app", "create",
+		"--name", "Linear MCP",
+		"--description", "Upstream Linear MCP server",
+		"--json",
+	)
+	var created appRecord
+	if err := json.Unmarshal([]byte(createJSON), &created); err != nil {
+		t.Fatalf("unmarshal app: %v", err)
+	}
+
+	// 2. Store Bearer token in Credential Vault
+	secretJSON := execCLI("secret", "set",
+		"--app", created.ID,
+		"--type", "bearer",
+		"--token", upstreamBearer,
+		"--json",
+	)
+	if strings.Contains(secretJSON, upstreamBearer) {
+		t.Fatalf("raw bearer token leaked in CLI output: %s", secretJSON)
+	}
+	var cred credentialSummaryView
+	if err := json.Unmarshal([]byte(secretJSON), &cred); err != nil {
+		t.Fatalf("unmarshal credential: %v", err)
+	}
+
+	// 3. Import MCP server via Streamable HTTP
+	importOut := execCLI("import", "mcp",
+		"--app", created.ID,
+		"--url", mcpTS.URL,
+		"--transport", "streamable-http",
+		"--auth", "bearer",
+		"--credential", cred.ID,
+	)
+	if !strings.Contains(importOut, "Imported 2 capabilities from MCP server linear-mcp") || strings.Contains(importOut, upstreamBearer) {
+		t.Fatalf("unexpected import mcp output: %s", importOut)
+	}
+
+	// 4. Re-verify connectivity via `zel connection check`
+	checkOut := execCLI("connection", "check", "--app", created.ID)
+	if !strings.Contains(checkOut, "Connection Check: HEALTHY") || !strings.Contains(checkOut, "Tools Found:   2") {
+		t.Fatalf("unexpected connection check output: %s", checkOut)
+	}
+
+	// 5. Confirm capabilities are listed as disabled drafts
+	capOut := execCLI("cap", "list", "--app", created.ID)
+	if !strings.Contains(capOut, "search_issues") || !strings.Contains(capOut, "delete_issue") || !strings.Contains(capOut, "draft") {
+		t.Fatalf("unexpected cap list output: %s", capOut)
+	}
+}
