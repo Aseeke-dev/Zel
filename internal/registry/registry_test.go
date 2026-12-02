@@ -14,6 +14,7 @@ import (
 	"zel/internal/middleware"
 	"zel/internal/netguard"
 	"zel/internal/registry"
+	"zel/internal/testdb"
 	"zel/internal/vault"
 )
 
@@ -27,25 +28,13 @@ func TestTenantDiscoveryRegistryFilteringAndIsolation(t *testing.T) {
 		dbURL = defaultRegistryTestDBURL
 	}
 
-	pool, err := database.ConnectPool(ctx, dbURL)
+	pool, err := testdb.NewPool(t, ctx, dbURL, "registry")
 	if err != nil {
-		t.Fatalf("connect test postgres: %v", err)
+		t.Fatalf("connect isolated test postgres: %v", err)
 	}
-	t.Cleanup(pool.Close)
 
 	if err := database.RunMigrations(ctx, pool); err != nil {
 		t.Fatalf("run migrations: %v", err)
-	}
-
-	_, err = pool.Exec(ctx, `
-		TRUNCATE TABLE
-			audit_events, capabilities, connections, credentials,
-			application_versions, application_members, applications,
-			api_keys, workspace_members, workspaces, developers
-		CASCADE
-	`)
-	if err != nil {
-		t.Fatalf("truncate tables: %v", err)
 	}
 
 	cipher, err := vault.NewCipherFromEnv(testRegistryEncKey)

@@ -2,17 +2,14 @@ package vault_test
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
-	"fmt"
-	"net/url"
 	"os"
 	"strings"
 	"testing"
 
 	"zel/internal/controlplane"
 	"zel/internal/database"
+	"zel/internal/testdb"
 	"zel/internal/vault"
 )
 
@@ -26,53 +23,13 @@ func TestVaultStoreRotateResolveAndRevoke(t *testing.T) {
 		dbURL = defaultVaultTestDBURL
 	}
 
-	adminPool, err := database.ConnectPool(ctx, dbURL)
-	if err != nil {
-		t.Fatalf("connect test postgres: %v", err)
-	}
-	t.Cleanup(adminPool.Close)
-
-	schemaBytes := make([]byte, 8)
-	if _, err := rand.Read(schemaBytes); err != nil {
-		t.Fatalf("generate temporary schema name: %v", err)
-	}
-	schemaName := "vault_test_" + hex.EncodeToString(schemaBytes)
-	if _, err := adminPool.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", schemaName)); err != nil {
-		t.Fatalf("create temporary schema: %v", err)
-	}
-	t.Cleanup(func() {
-		if _, err := adminPool.Exec(context.Background(), fmt.Sprintf("DROP SCHEMA %s CASCADE", schemaName)); err != nil {
-			t.Errorf("drop temporary schema: %v", err)
-		}
-	})
-
-	testURL, err := url.Parse(dbURL)
-	if err != nil {
-		t.Fatalf("parse test postgres URL: %v", err)
-	}
-	query := testURL.Query()
-	query.Set("search_path", schemaName)
-	testURL.RawQuery = query.Encode()
-
-	pool, err := database.ConnectPool(ctx, testURL.String())
+	pool, err := testdb.NewPool(t, ctx, dbURL, "vault")
 	if err != nil {
 		t.Fatalf("connect isolated test postgres: %v", err)
 	}
-	t.Cleanup(pool.Close)
 
 	if err := database.RunMigrations(ctx, pool); err != nil {
 		t.Fatalf("run migrations: %v", err)
-	}
-
-	_, err = pool.Exec(ctx, `
-		TRUNCATE TABLE
-			audit_events, capabilities, connections, credentials,
-			application_versions, application_members, applications,
-			api_keys, workspace_members, workspaces, developers
-		CASCADE
-	`)
-	if err != nil {
-		t.Fatalf("truncate tables: %v", err)
 	}
 
 	cpStore := controlplane.NewPostgresStore(pool)

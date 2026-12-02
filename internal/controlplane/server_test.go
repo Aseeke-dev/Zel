@@ -15,6 +15,7 @@ import (
 	"zel/internal/database"
 	"zel/internal/middleware"
 	"zel/internal/netguard"
+	"zel/internal/testdb"
 	"zel/internal/vault"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -40,29 +41,13 @@ func setupTestServerWithOptions(t *testing.T, withVault bool, netOpts netguard.O
 		dbURL = defaultTestDatabaseURL
 	}
 
-	pool, err := database.ConnectPool(ctx, dbURL)
+	pool, err := testdb.NewPool(t, ctx, dbURL, "controlplane")
 	if err != nil {
-		t.Fatalf("connect test postgres (%s): %v — is docker compose running?", dbURL, err)
+		t.Fatalf("connect isolated test postgres: %v — is docker compose running?", err)
 	}
-	t.Cleanup(pool.Close)
 
 	if err := database.RunMigrations(ctx, pool); err != nil {
 		t.Fatalf("run test migrations: %v", err)
-	}
-
-	_, err = pool.Exec(ctx, `
-		TRUNCATE TABLE
-			application_versions,
-			application_members,
-			applications,
-			api_keys,
-			workspace_members,
-			workspaces,
-			developers
-		CASCADE
-	`)
-	if err != nil {
-		t.Fatalf("truncate test tables: %v", err)
 	}
 
 	store := controlplane.NewPostgresStore(pool)

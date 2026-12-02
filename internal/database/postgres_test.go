@@ -2,15 +2,12 @@ package database_test
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"fmt"
-	"net/url"
 	"os"
 	"testing"
 	"time"
 
 	"zel/internal/database"
+	"zel/internal/testdb"
 )
 
 const defaultTestDatabaseURL = "postgres://zel:zel_dev_password@localhost:5434/zel_test?sslmode=disable"
@@ -24,41 +21,10 @@ func TestConnectPoolAndRunMigrations(t *testing.T) {
 		databaseURL = defaultTestDatabaseURL
 	}
 
-	adminPool, err := database.ConnectPool(ctx, databaseURL)
+	pool, err := testdb.NewPool(t, ctx, databaseURL, "database")
 	if err != nil {
-		t.Fatalf("connect to test postgres: %v", err)
+		t.Fatalf("connect to isolated test postgres: %v", err)
 	}
-	t.Cleanup(adminPool.Close)
-
-	schemaBytes := make([]byte, 8)
-	if _, err := rand.Read(schemaBytes); err != nil {
-		t.Fatalf("generate temporary schema name: %v", err)
-	}
-	schemaName := "db_test_" + hex.EncodeToString(schemaBytes)
-	if _, err := adminPool.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", schemaName)); err != nil {
-		t.Fatalf("create temporary schema: %v", err)
-	}
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := adminPool.Exec(cleanupCtx, fmt.Sprintf("DROP SCHEMA %s CASCADE", schemaName)); err != nil {
-			t.Errorf("drop temporary schema: %v", err)
-		}
-	})
-
-	testURL, err := url.Parse(databaseURL)
-	if err != nil {
-		t.Fatalf("parse test postgres URL: %v", err)
-	}
-	query := testURL.Query()
-	query.Set("search_path", schemaName)
-	testURL.RawQuery = query.Encode()
-
-	pool, err := database.ConnectPool(ctx, testURL.String())
-	if err != nil {
-		t.Fatalf("connect isolated test pool: %v", err)
-	}
-	t.Cleanup(pool.Close)
 
 	if got := pool.Config().MaxConns; got != 20 {
 		t.Errorf("MaxConns = %d, want 20", got)

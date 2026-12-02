@@ -15,10 +15,12 @@ import (
 	"zel/internal/database"
 	"zel/internal/middleware"
 	"zel/internal/netguard"
+	"zel/internal/registry"
+	"zel/internal/testdb"
 	"zel/internal/vault"
 )
 
-const defaultCLITestDBURL = "postgres://zel:zel_dev_password@localhost:5434/zel_dev?sslmode=disable"
+const defaultCLITestDBURL = "postgres://zel:zel_dev_password@localhost:5434/zel_test?sslmode=disable"
 const testCLIEncryptionKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func TestCLIEndToEndWorkflow(t *testing.T) {
@@ -28,25 +30,13 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		dbURL = defaultCLITestDBURL
 	}
 
-	pool, err := database.ConnectPool(ctx, dbURL)
+	pool, err := testdb.NewPool(t, ctx, dbURL, "cli")
 	if err != nil {
-		t.Fatalf("connect test postgres: %v", err)
+		t.Fatalf("connect isolated test postgres: %v", err)
 	}
-	t.Cleanup(pool.Close)
 
 	if err := database.RunMigrations(ctx, pool); err != nil {
 		t.Fatalf("run migrations: %v", err)
-	}
-
-	_, err = pool.Exec(ctx, `
-		TRUNCATE TABLE
-			audit_events, capabilities, connections, credentials,
-			application_versions, application_members, applications,
-			api_keys, workspace_members, workspaces, developers
-		CASCADE
-	`)
-	if err != nil {
-		t.Fatalf("truncate tables: %v", err)
 	}
 
 	cipher, err := vault.NewCipherFromEnv(testCLIEncryptionKey)
@@ -198,25 +188,13 @@ func TestCLIMCPImportAndConnectionCheck(t *testing.T) {
 		dbURL = defaultCLITestDBURL
 	}
 
-	pool, err := database.ConnectPool(ctx, dbURL)
+	pool, err := testdb.NewPool(t, ctx, dbURL, "cli")
 	if err != nil {
-		t.Fatalf("connect test postgres: %v", err)
+		t.Fatalf("connect isolated test postgres: %v", err)
 	}
-	t.Cleanup(pool.Close)
 
 	if err := database.RunMigrations(ctx, pool); err != nil {
 		t.Fatalf("run migrations: %v", err)
-	}
-
-	_, err = pool.Exec(ctx, `
-		TRUNCATE TABLE
-			audit_events, capabilities, connections, credentials,
-			application_versions, application_members, applications,
-			api_keys, workspace_members, workspaces, developers
-		CASCADE
-	`)
-	if err != nil {
-		t.Fatalf("truncate tables: %v", err)
 	}
 
 	cipher, err := vault.NewCipherFromEnv(testCLIEncryptionKey)
@@ -346,5 +324,254 @@ func TestCLIMCPImportAndConnectionCheck(t *testing.T) {
 	capOut := execCLI("cap", "list", "--app", created.ID)
 	if !strings.Contains(capOut, "search_issues") || !strings.Contains(capOut, "delete_issue") || !strings.Contains(capOut, "draft") {
 		t.Fatalf("unexpected cap list output: %s", capOut)
+	}
+}
+
+func TestMonth1GovernanceAndRegistryE2E(t *testing.T) {
+	ctx := context.Background()
+	dbURL := os.Getenv("TEST_DATABASE_URL")
+	if dbURL == "" {
+		dbURL = defaultCLITestDBURL
+	}
+
+	pool, err := testdb.NewPool(t, ctx, dbURL, "cli")
+	if err != nil {
+		t.Fatalf("connect isolated test postgres: %v", err)
+	}
+
+	if err := database.RunMigrations(ctx, pool); err != nil {
+		t.Fatalf("run migrations: %v", err)
+	}
+
+	cipher, err := vault.NewCipherFromEnv(testCLIEncryptionKey)
+	if err != nil {
+		t.Fatalf("NewCipherFromEnv: %v", err)
+	}
+
+	store := controlplane.NewPostgresStore(pool)
+	svc := controlplane.NewService(store)
+	svc.ConfigureInteroperability(vault.NewService(pool, cipher), netguard.Options{
+		AllowHTTP:            true,
+		AllowPrivateNetworks: true,
+	})
+
+	rl := middleware.NewTenantRateLimiter()
+	auth := middleware.TenantAuth(svc)
+	protect := func(next http.Handler) http.Handler {
+		return auth(rl.Middleware(next))
+	}
+
+	mux := http.NewServeMux()
+	controlplane.NewHandler(svc, rl).RegisterRoutes(mux, protect)
+	registry.NewHandler(registry.NewService(pool)).RegisterRoutes(mux, protect)
+
+	ts := httptest.NewServer(middleware.RequestID(mux))
+	t.Cleanup(ts.Close)
+
+	// Mock 1: Streamable HTTP MCP Server
+	const streamBearer = "tok_month1_streamable_secret_1122"
+	streamMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+streamBearer {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		switch req.Method {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Mcp-Session-Id", "sess_m1_stream")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"linear-mcp","version":"2.0.0"}}}`))
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"tools":[
+				{"name":"search_issues","description":"Search Linear issues","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
+				{"name":"delete_issue","description":"Delete a Linear issue","inputSchema":{"type":"object","properties":{"issue_id":{"type":"string"}},"required":["issue_id"]}}
+			]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(streamMCP.Close)
+
+	// Mock 2: Legacy HTTP+SSE MCP Server
+	sseSessions := make(map[string]chan string)
+	sseMux := http.NewServeMux()
+	sseMux.HandleFunc("/sse", func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		ch := make(chan string, 8)
+		sseSessions["m1_sse_1"] = ch
+		defer delete(sseSessions, "m1_sse_1")
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: endpoint\ndata: /messages?sessionId=m1_sse_1\n\n"))
+		flusher.Flush()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case msg := <-ch:
+				_, _ = w.Write([]byte("event: message\ndata: " + msg + "\n\n"))
+				flusher.Flush()
+			}
+		}
+	})
+	sseMux.HandleFunc("/messages", func(w http.ResponseWriter, r *http.Request) {
+		ch := sseSessions[r.URL.Query().Get("sessionId")]
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "initialize":
+			ch <- `{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"notes-sse-mcp","version":"1.0.0"}}}`
+		case "tools/list":
+			ch <- `{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"tools":[{"name":"search_notes","description":"Search workspace notes","inputSchema":{"type":"object","properties":{"q":{"type":"string"}}}}]}}`
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+	legacySSEMCP := httptest.NewServer(sseMux)
+	t.Cleanup(legacySSEMCP.Close)
+
+	tmpDir := t.TempDir()
+	t.Setenv("ZEL_CONFIG_PATH", filepath.Join(tmpDir, ".zel", "config.json"))
+
+	execCLI := func(args ...string) string {
+		t.Helper()
+		var outBuf, errBuf bytes.Buffer
+		if err := run(args, &outBuf, &errBuf); err != nil {
+			t.Fatalf("zel %v failed: %v (stderr=%s)", args, err, errBuf.String())
+		}
+		return outBuf.String()
+	}
+
+	// 1. Onboard workspace
+	execCLI("init", "--api-url", ts.URL, "--email", "m1@zel.dev", "--name", "Month1 Dev", "--workspace", "m1-ws")
+
+	// 2. Register REST/OpenAPI application, approve 1 of 2 tools, and publish v1
+	var restApp appRecord
+	_ = json.Unmarshal([]byte(execCLI("app", "create", "--name", "Billing REST", "--env", "production", "--json")), &restApp)
+
+	const restAPIKey = "sk_live_month1_rest_secret_7788"
+	var restCred credentialSummaryView
+	_ = json.Unmarshal([]byte(execCLI("secret", "set", "--app", restApp.ID, "--type", "api_key", "--key", restAPIKey, "--json")), &restCred)
+
+	execCLI("connection", "set", "--app", restApp.ID, "--protocol", "rest", "--base-url", "https://billing.example.com/v1", "--auth", "api_key", "--credential", restCred.ID)
+
+	specPath := filepath.Join(tmpDir, "billing.yaml")
+	_ = os.WriteFile(specPath, []byte(`
+openapi: 3.0.3
+info:
+  title: Billing API
+  version: 1.0.0
+paths:
+  /invoices/{id}:
+    get:
+      operationId: get_invoice
+      summary: Retrieve invoice details
+      responses:
+        "200":
+          description: ok
+  /invoices/{id}/refund:
+    post:
+      operationId: refund_invoice
+      summary: Issue full refund
+      responses:
+        "200":
+          description: refunded
+`), 0o600)
+
+	var restImport struct {
+		Capabilities []capabilityDTO `json:"capabilities"`
+	}
+	_ = json.Unmarshal([]byte(execCLI("import", "openapi", "--app", restApp.ID, "--file", specPath, "--json")), &restImport)
+
+	var getInvoiceID string
+	for _, c := range restImport.Capabilities {
+		if c.Name == "get_invoice" {
+			getInvoiceID = c.ID
+		}
+	}
+
+	inspectOut := execCLI("cap", "inspect", getInvoiceID)
+	if !strings.Contains(inspectOut, "GET /invoices/{id}") {
+		t.Fatalf("unexpected cap inspect output: %s", inspectOut)
+	}
+
+	execCLI("cap", "update", getInvoiceID, "--enable", "--risk", "low", "--permissions", "billing:read")
+	pubRestOut := execCLI("app", "publish", restApp.ID)
+	if !strings.Contains(pubRestOut, "Version:      v1") {
+		t.Fatalf("unexpected app publish output: %s", pubRestOut)
+	}
+
+	// 3. Register Streamable HTTP MCP application, approve `search_issues`, and publish v1
+	var mcpApp appRecord
+	_ = json.Unmarshal([]byte(execCLI("app", "create", "--name", "Linear MCP", "--env", "production", "--json")), &mcpApp)
+
+	var mcpCred credentialSummaryView
+	_ = json.Unmarshal([]byte(execCLI("secret", "set", "--app", mcpApp.ID, "--type", "bearer", "--token", streamBearer, "--json")), &mcpCred)
+
+	var mcpImport struct {
+		Capabilities []capabilityDTO `json:"capabilities"`
+	}
+	_ = json.Unmarshal([]byte(execCLI("import", "mcp", "--app", mcpApp.ID, "--url", streamMCP.URL, "--transport", "streamable-http", "--auth", "bearer", "--credential", mcpCred.ID, "--json")), &mcpImport)
+
+	for _, c := range mcpImport.Capabilities {
+		if c.Name == "search_issues" {
+			execCLI("cap", "update", c.ID, "--enable", "--risk", "low")
+		}
+	}
+	execCLI("app", "publish", mcpApp.ID)
+
+	// 4. Register Legacy HTTP+SSE MCP application, approve `search_notes`, and publish v1
+	var sseApp appRecord
+	_ = json.Unmarshal([]byte(execCLI("app", "create", "--name", "Notes SSE MCP", "--env", "production", "--json")), &sseApp)
+
+	var sseImport struct {
+		Capabilities []capabilityDTO `json:"capabilities"`
+	}
+	_ = json.Unmarshal([]byte(execCLI("import", "mcp", "--app", sseApp.ID, "--url", legacySSEMCP.URL+"/sse", "--transport", "sse", "--json")), &sseImport)
+	execCLI("cap", "update", sseImport.Capabilities[0].ID, "--enable")
+	execCLI("app", "publish", sseApp.ID)
+
+	// 5. Query Tenant Discovery Registry & verify secret-free normalized output
+	regAppsOut := execCLI("registry", "apps")
+	if !strings.Contains(regAppsOut, "Billing REST") || !strings.Contains(regAppsOut, "Linear MCP") || !strings.Contains(regAppsOut, "Notes SSE MCP") {
+		t.Fatalf("expected all 3 published apps in registry apps output: %s", regAppsOut)
+	}
+
+	regCapsJSON := execCLI("registry", "list", "--json")
+	if strings.Contains(regCapsJSON, restAPIKey) || strings.Contains(regCapsJSON, streamBearer) {
+		t.Fatalf("plaintext secret leaked in registry output: %s", regCapsJSON)
+	}
+	if !strings.Contains(regCapsJSON, "get_invoice") || !strings.Contains(regCapsJSON, "search_issues") || !strings.Contains(regCapsJSON, "search_notes") {
+		t.Fatalf("expected all 3 approved capabilities in registry list: %s", regCapsJSON)
+	}
+	if strings.Contains(regCapsJSON, "refund_invoice") || strings.Contains(regCapsJSON, "delete_issue") {
+		t.Fatalf("unapproved capabilities must not appear in default registry list: %s", regCapsJSON)
+	}
+
+	// Verify protocol filter works across MCP vs REST
+	mcpOnlyOut := execCLI("registry", "list", "--protocol", "mcp")
+	if !strings.Contains(mcpOnlyOut, "search_issues") || !strings.Contains(mcpOnlyOut, "search_notes") || strings.Contains(mcpOnlyOut, "get_invoice") {
+		t.Fatalf("unexpected --protocol mcp filtered output: %s", mcpOnlyOut)
+	}
+
+	// Verify immutable version history
+	verOut := execCLI("app", "versions", restApp.ID)
+	if !strings.Contains(verOut, "v1") {
+		t.Fatalf("expected v1 in app versions output: %s", verOut)
 	}
 }
