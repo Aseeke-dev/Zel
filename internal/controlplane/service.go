@@ -446,5 +446,10 @@ func (s *Service) GetApplicationVersion(ctx context.Context, workspaceID, develo
 }
 
 func (s *Service) ListApplicationVersions(ctx context.Context, workspaceID, developerID, appID string) ([]ApplicationVersion, error) {
+	if pg, ok := s.repo.(*PostgresStore); ok {
+		if err := pg.EnsureGovernanceSchema(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return s.repo.ListApplicationVersions(ctx, workspaceID, developerID, appID)
 }

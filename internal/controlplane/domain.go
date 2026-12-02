@@ -121,15 +121,18 @@ type ApplicationMember struct {
 
 // ApplicationVersion stores immutable configuration and capability snapshots upon publication.
 type ApplicationVersion struct {
-	ID              string         `json:"id"`
-	ApplicationID   string         `json:"application_id"`
-	VersionNumber   int            `json:"version_number"`
-	SemanticVersion string         `json:"semantic_version"`
-	SchemaVersion   string         `json:"schema_version"`
-	ManifestYAML    string         `json:"manifest_yaml,omitempty"`
-	Discovery       map[string]any `json:"discovery,omitempty"`
-	Interfaces      []any          `json:"interfaces,omitempty"`
-	Capabilities    []any          `json:"capabilities,omitempty"`
-	CreatedBy       string         `json:"created_by"`
-	CreatedAt       time.Time      `json:"created_at"`
+	ID              string                      `json:"id"`
+	WorkspaceID     string                      `json:"workspace_id,omitempty"`
+	ApplicationID   string                      `json:"application_id"`
+	VersionNumber   int                         `json:"version_number"`
+	SemanticVersion string                      `json:"semantic_version"`
+	SchemaVersion   string                      `json:"schema_version"`
+	ManifestYAML    string                      `json:"manifest_yaml,omitempty"`
+	Discovery       map[string]any              `json:"discovery,omitempty"`
+	Interfaces      []any                       `json:"interfaces,omitempty"`
+	Capabilities    []any                       `json:"capabilities,omitempty"`
+	Snapshot        *ApplicationVersionSnapshot `json:"snapshot,omitempty"`
+	PublishedBy     string                      `json:"published_by,omitempty"`
+	CreatedBy       string                      `json:"created_by"`
+	CreatedAt       time.Time                   `json:"created_at"`
 }

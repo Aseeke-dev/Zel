@@ -702,11 +702,14 @@ func (s *PostgresStore) ListApplicationVersions(ctx context.Context, workspaceID
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, application_id, version_number, semantic_version, schema_version,
-		       manifest_yaml, discovery, interfaces, capabilities, created_by, created_at
-		FROM application_versions
-		WHERE application_id = $1
-		ORDER BY version_number DESC
+		SELECT v.id, COALESCE(v.workspace_id, a.workspace_id), v.application_id,
+		       v.version_number, v.semantic_version, v.schema_version, v.manifest_yaml,
+		       v.discovery, v.interfaces, v.capabilities, v.created_by, v.created_at,
+		       v.snapshot, COALESCE(v.published_by, v.created_by)
+		FROM application_versions v
+		JOIN applications a ON a.id = v.application_id
+		WHERE v.application_id = $1
+		ORDER BY v.version_number DESC
 	`, appID)
 	if err != nil {
 		return nil, mapDBError(err)
@@ -716,15 +719,23 @@ func (s *PostgresStore) ListApplicationVersions(ctx context.Context, workspaceID
 	versions := make([]ApplicationVersion, 0)
 	for rows.Next() {
 		var v ApplicationVersion
-		var discRaw, ifaceRaw, capRaw []byte
+		var discRaw, ifaceRaw, capRaw, snapshotRaw []byte
 		if err := rows.Scan(
-			&v.ID, &v.ApplicationID, &v.VersionNumber, &v.SemanticVersion, &v.SchemaVersion,
+			&v.ID, &v.WorkspaceID, &v.ApplicationID, &v.VersionNumber, &v.SemanticVersion, &v.SchemaVersion,
 			&v.ManifestYAML, &discRaw, &ifaceRaw, &capRaw, &v.CreatedBy, &v.CreatedAt,
+			&snapshotRaw, &v.PublishedBy,
 		); err != nil {
 			return nil, mapDBError(err)
 		}
 		if err := unmarshalVersionJSON(discRaw, ifaceRaw, capRaw, &v); err != nil {
 			return nil, err
+		}
+		if len(snapshotRaw) > 0 {
+			var snapshot ApplicationVersionSnapshot
+			if err := json.Unmarshal(snapshotRaw, &snapshot); err != nil {
+				return nil, fmt.Errorf("unmarshal application version snapshot: %w", err)
+			}
+			v.Snapshot = &snapshot
 		}
 		versions = append(versions, v)
 	}

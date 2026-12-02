@@ -60,6 +60,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, protect func(http.Handler) 
 	mux.Handle("GET /v1/applications/{id}/versions/{version_id}", protect(http.HandlerFunc(h.handleGetVersion)))
 
 	h.registerInteroperabilityRoutes(mux, protect)
+	h.registerGovernanceRoutes(mux, protect)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
