@@ -15,6 +15,7 @@ import (
 	"zel/internal/database"
 	"zel/internal/middleware"
 	"zel/internal/netguard"
+	"zel/internal/registry"
 	"zel/internal/vault"
 )
 
@@ -84,6 +85,10 @@ func main() {
 
 	handler := controlplane.NewHandler(svc, rateLimiter)
 	handler.RegisterRoutes(mux, protect)
+
+	registrySvc := registry.NewService(pool)
+	registryHandler := registry.NewHandler(registrySvc)
+	registryHandler.RegisterRoutes(mux, protect)
 
 	srv := &http.Server{
 		Addr:              ":" + port,
