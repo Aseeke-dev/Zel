@@ -53,6 +53,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runImport(ctx, args[1:], stdout, stderr)
 	case "cap":
 		return runCap(ctx, args[1:], stdout, stderr)
+	case "registry":
+		return runRegistry(ctx, args[1:], stdout, stderr)
 	default:
 		printRootUsage(stderr)
 		return fmt.Errorf("unknown command %q", args[0])
@@ -68,11 +70,12 @@ Usage:
 Core Commands:
   init              Create a workspace and save API credentials to ~/.zel/config.json
   auth whoami       Display the currently authenticated developer and workspace
-  app               Manage registered business applications (create, list, get)
+  app               Manage registered applications (create, list, get, publish, unpublish, versions)
   secret            Store, list, rotate, and revoke encrypted upstream credentials
   connection        Configure, inspect, and health-check upstream endpoints (set, get, check)
   import            Import OpenAPI 3.x specs or discover MCP servers (openapi, mcp)
-  cap               Inspect discovered canonical capabilities (cap list)
+  cap               Inspect, review, and govern capabilities (list, inspect, update)
+  registry          Query the tenant-scoped discovery registry (list, apps)
   version           Print CLI version`)
 }
 
@@ -273,6 +276,12 @@ func runApp(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		return runAppList(ctx, args[1:], stdout, stderr)
 	case "get":
 		return runAppGet(ctx, args[1:], stdout, stderr)
+	case "publish":
+		return runAppPublish(ctx, args[1:], stdout, stderr)
+	case "unpublish":
+		return runAppUnpublish(ctx, args[1:], stdout, stderr)
+	case "versions":
+		return runAppVersions(ctx, args[1:], stdout, stderr)
 	default:
 		return fmt.Errorf("unknown app subcommand %q (expected: create, list, get)", args[0])
 	}
