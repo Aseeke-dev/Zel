@@ -122,6 +122,7 @@ func normalizeMCPTools(workspaceID, appID string, tools []DiscoveredTool, now ti
 			RequiredPermissions:  []string{},
 			RiskLevel:            risk,
 			ConfirmationRequired: confirm,
+			TimeoutMs:            capability.DefaultTimeoutMs,
 			Enabled:              false,
 			Status:               capability.StatusDraft,
 			CreatedAt:            now,

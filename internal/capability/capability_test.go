@@ -40,6 +40,9 @@ func TestNormalizeFromREST(t *testing.T) {
 	if !getCap.ExecutionMapping.Timeout.Retryable {
 		t.Fatalf("expected GET operation to be marked retryable")
 	}
+	if getCap.TimeoutMs != capability.DefaultTimeoutMs {
+		t.Fatalf("expected default timeout %dms, got %dms", capability.DefaultTimeoutMs, getCap.TimeoutMs)
+	}
 
 	delCap, err := capability.NormalizeFromREST(capability.RESTNormalizationInput{
 		ID:            "cap_delete_booking",
@@ -88,6 +91,9 @@ func TestNormalizeFromMCPAndAgentProjection(t *testing.T) {
 	}
 	if mcpCap.RiskLevel != capability.RiskHigh || !mcpCap.ConfirmationRequired {
 		t.Fatalf("expected issue_refund to be classified high risk with confirmation")
+	}
+	if mcpCap.TimeoutMs != capability.DefaultTimeoutMs {
+		t.Fatalf("expected default timeout %dms, got %dms", capability.DefaultTimeoutMs, mcpCap.TimeoutMs)
 	}
 
 	tool := mcpCap.ToAgentTool()

@@ -641,7 +641,7 @@ func (s *PostgresStore) UpsertImportedCapabilities(ctx context.Context, workspac
 				updated_at            = EXCLUDED.updated_at
 			RETURNING id, workspace_id, application_id, COALESCE(version_id, ''), name, description,
 			          source_protocol, execution_mapping, input_schema, output_schema,
-			          required_permissions, risk_level, confirmation_required, enabled, status,
+			          required_permissions, risk_level, confirmation_required, timeout_ms, rate_limit_rpm, enabled, status,
 			          created_at, updated_at
 		`,
 			c.ID, workspaceID, appID, c.Name, c.Description, string(c.SourceProtocol),
@@ -650,7 +650,7 @@ func (s *PostgresStore) UpsertImportedCapabilities(ctx context.Context, workspac
 		).Scan(
 			&row.ID, &row.WorkspaceID, &row.ApplicationID, &row.VersionID, &row.Name, &row.Description,
 			&protoStr, &rawMap, &rawIn, &rawOut,
-			&rawPerms, &riskStr, &row.ConfirmationRequired, &row.Enabled, &statusStr,
+			&rawPerms, &riskStr, &row.ConfirmationRequired, &row.TimeoutMs, &row.RateLimitRPM, &row.Enabled, &statusStr,
 			&row.CreatedAt, &row.UpdatedAt,
 		)
 		if err != nil {
@@ -682,7 +682,7 @@ func (s *PostgresStore) ListCapabilitiesByApplication(ctx context.Context, works
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, workspace_id, application_id, COALESCE(version_id, ''), name, description,
 		       source_protocol, execution_mapping, input_schema, output_schema,
-		       required_permissions, risk_level, confirmation_required, enabled, status,
+		       required_permissions, risk_level, confirmation_required, timeout_ms, rate_limit_rpm, enabled, status,
 		       created_at, updated_at
 		FROM capabilities
 		WHERE workspace_id = $1 AND application_id = $2
@@ -701,7 +701,7 @@ func (s *PostgresStore) ListCapabilitiesByApplication(ctx context.Context, works
 		if err := rows.Scan(
 			&row.ID, &row.WorkspaceID, &row.ApplicationID, &row.VersionID, &row.Name, &row.Description,
 			&protoStr, &rawMap, &rawIn, &rawOut,
-			&rawPerms, &riskStr, &row.ConfirmationRequired, &row.Enabled, &statusStr,
+			&rawPerms, &riskStr, &row.ConfirmationRequired, &row.TimeoutMs, &row.RateLimitRPM, &row.Enabled, &statusStr,
 			&row.CreatedAt, &row.UpdatedAt,
 		); err != nil {
 			return nil, mapDBError(err)

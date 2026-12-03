@@ -21,6 +21,9 @@ type UpdateCapabilityInput struct {
 	RequiredPermissions  *[]string             `json:"required_permissions,omitempty"`
 	RiskLevel            *capability.RiskLevel `json:"risk_level,omitempty"`
 	ConfirmationRequired *bool                 `json:"confirmation_required,omitempty"`
+	TimeoutMs            *int                  `json:"timeout_ms,omitempty"`
+	RateLimitRPM         *int                  `json:"rate_limit_rpm,omitempty"`
+	ClearRateLimit       bool                  `json:"clear_rate_limit,omitempty"`
 	Enabled              *bool                 `json:"enabled,omitempty"`
 }
 
@@ -55,6 +58,8 @@ func (s *PostgresStore) EnsureGovernanceSchema(ctx context.Context) error {
 	stmts := []string{
 		`ALTER TABLE applications ADD COLUMN IF NOT EXISTS published_version_id TEXT`,
 		`ALTER TABLE applications DROP CONSTRAINT IF EXISTS applications_status_check`,
+		`ALTER TABLE capabilities ADD COLUMN IF NOT EXISTS timeout_ms INTEGER NOT NULL DEFAULT 15000 CHECK (timeout_ms >= 100 AND timeout_ms <= 60000)`,
+		`ALTER TABLE capabilities ADD COLUMN IF NOT EXISTS rate_limit_rpm INTEGER NULL CHECK (rate_limit_rpm IS NULL OR rate_limit_rpm > 0)`,
 		`ALTER TABLE applications ADD CONSTRAINT applications_status_check CHECK (status IN ('draft', 'configured', 'published', 'disabled'))`,
 		`ALTER TABLE capabilities DROP CONSTRAINT IF EXISTS capabilities_status_check`,
 		`ALTER TABLE capabilities ADD CONSTRAINT capabilities_status_check CHECK (status IN ('draft', 'approved', 'active', 'disabled'))`,
@@ -112,8 +117,18 @@ func (s *Service) UpdateCapability(ctx context.Context, workspaceID, developerID
 
 	if in.Name == nil && in.Description == nil && in.InputSchema == nil &&
 		in.RequiredPermissions == nil && in.RiskLevel == nil &&
-		in.ConfirmationRequired == nil && in.Enabled == nil {
+		in.ConfirmationRequired == nil && in.TimeoutMs == nil &&
+		in.RateLimitRPM == nil && !in.ClearRateLimit && in.Enabled == nil {
 		return capability.CanonicalCapability{}, fmt.Errorf("%w: at least one field must be provided for update", ErrInvalidInput)
+	}
+
+	if in.TimeoutMs != nil {
+		if *in.TimeoutMs < capability.MinTimeoutMs || *in.TimeoutMs > capability.MaxTimeoutMs {
+			return capability.CanonicalCapability{}, fmt.Errorf("%w: timeout_ms must be between %d and %d", ErrInvalidInput, capability.MinTimeoutMs, capability.MaxTimeoutMs)
+		}
+	}
+	if in.RateLimitRPM != nil && *in.RateLimitRPM <= 0 {
+		return capability.CanonicalCapability{}, fmt.Errorf("%w: rate_limit_rpm must be greater than 0", ErrInvalidInput)
 	}
 
 	if in.RiskLevel != nil {
@@ -259,14 +274,14 @@ func (s *PostgresStore) GetCapabilityByID(ctx context.Context, workspaceID, capI
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, workspace_id, application_id, COALESCE(version_id, ''), name, description,
 		       source_protocol, execution_mapping, input_schema, output_schema,
-		       required_permissions, risk_level, confirmation_required, enabled, status,
+		       required_permissions, risk_level, confirmation_required, timeout_ms, rate_limit_rpm, enabled, status,
 		       created_at, updated_at
 		FROM capabilities
 		WHERE workspace_id = $1 AND id = $2
 	`, workspaceID, strings.TrimSpace(capID)).Scan(
 		&row.ID, &row.WorkspaceID, &row.ApplicationID, &row.VersionID, &row.Name, &row.Description,
 		&protoStr, &rawMap, &rawIn, &rawOut,
-		&rawPerms, &riskStr, &row.ConfirmationRequired, &row.Enabled, &statusStr,
+		&rawPerms, &riskStr, &row.ConfirmationRequired, &row.TimeoutMs, &row.RateLimitRPM, &row.Enabled, &statusStr,
 		&row.CreatedAt, &row.UpdatedAt,
 	)
 	if err != nil {
@@ -300,7 +315,7 @@ func (s *PostgresStore) UpdateCapabilityGoverned(ctx context.Context, workspaceI
 	err = tx.QueryRow(ctx, `
 		SELECT id, workspace_id, application_id, COALESCE(version_id, ''), name, description,
 		       source_protocol, execution_mapping, input_schema, output_schema,
-		       required_permissions, risk_level, confirmation_required, enabled, status,
+		       required_permissions, risk_level, confirmation_required, timeout_ms, rate_limit_rpm, enabled, status,
 		       created_at, updated_at
 		FROM capabilities
 		WHERE workspace_id = $1 AND id = $2
@@ -308,7 +323,7 @@ func (s *PostgresStore) UpdateCapabilityGoverned(ctx context.Context, workspaceI
 	`, workspaceID, strings.TrimSpace(capID)).Scan(
 		&current.ID, &current.WorkspaceID, &current.ApplicationID, &current.VersionID, &current.Name, &current.Description,
 		&protoStr, &rawMap, &rawIn, &rawOut,
-		&rawPerms, &riskStr, &current.ConfirmationRequired, &current.Enabled, &statusStr,
+		&rawPerms, &riskStr, &current.ConfirmationRequired, &current.TimeoutMs, &current.RateLimitRPM, &current.Enabled, &statusStr,
 		&current.CreatedAt, &current.UpdatedAt,
 	)
 	if err != nil {
@@ -359,6 +374,15 @@ func (s *PostgresStore) UpdateCapabilityGoverned(ctx context.Context, workspaceI
 	if in.ConfirmationRequired != nil {
 		current.ConfirmationRequired = *in.ConfirmationRequired
 	}
+	if in.TimeoutMs != nil {
+		current.TimeoutMs = *in.TimeoutMs
+	}
+	if in.ClearRateLimit {
+		current.RateLimitRPM = nil
+	} else if in.RateLimitRPM != nil {
+		val := *in.RateLimitRPM
+		current.RateLimitRPM = &val
+	}
 	if in.Enabled != nil {
 		current.Enabled = *in.Enabled
 		if *in.Enabled {
@@ -396,20 +420,22 @@ func (s *PostgresStore) UpdateCapabilityGoverned(ctx context.Context, workspaceI
 		    confirmation_required = $6,
 		    enabled               = $7,
 		    status                = $8,
-		    updated_at            = $9
-		WHERE workspace_id = $10 AND id = $11
+		    updated_at            = $9,
+		    timeout_ms            = $10,
+		    rate_limit_rpm        = $11
+		WHERE workspace_id = $12 AND id = $13
 		RETURNING id, workspace_id, application_id, COALESCE(version_id, ''), name, description,
 		          source_protocol, execution_mapping, input_schema, output_schema,
-		          required_permissions, risk_level, confirmation_required, enabled, status,
+		          required_permissions, risk_level, confirmation_required, timeout_ms, rate_limit_rpm, enabled, status,
 		          created_at, updated_at
 	`,
 		current.Name, current.Description, inBytes, permBytes,
 		string(current.RiskLevel), current.ConfirmationRequired, current.Enabled, string(current.Status),
-		now, workspaceID, current.ID,
+		now, current.TimeoutMs, current.RateLimitRPM, workspaceID, current.ID,
 	).Scan(
 		&updated.ID, &updated.WorkspaceID, &updated.ApplicationID, &updated.VersionID, &updated.Name, &updated.Description,
 		&uProto, &uMap, &uIn, &uOut,
-		&uPerms, &uRisk, &updated.ConfirmationRequired, &updated.Enabled, &uStatus,
+		&uPerms, &uRisk, &updated.ConfirmationRequired, &updated.TimeoutMs, &updated.RateLimitRPM, &updated.Enabled, &uStatus,
 		&updated.CreatedAt, &updated.UpdatedAt,
 	)
 	if err != nil {
@@ -478,7 +504,7 @@ func (s *PostgresStore) PublishApplicationTx(ctx context.Context, workspaceID, d
 	rows, err := tx.Query(ctx, `
 		SELECT id, workspace_id, application_id, COALESCE(version_id, ''), name, description,
 		       source_protocol, execution_mapping, input_schema, output_schema,
-		       required_permissions, risk_level, confirmation_required, enabled, status,
+		       required_permissions, risk_level, confirmation_required, timeout_ms, rate_limit_rpm, enabled, status,
 		       created_at, updated_at
 		FROM capabilities
 		WHERE workspace_id = $1 AND application_id = $2 AND enabled = TRUE
@@ -496,7 +522,7 @@ func (s *PostgresStore) PublishApplicationTx(ctx context.Context, workspaceID, d
 		if err := rows.Scan(
 			&c.ID, &c.WorkspaceID, &c.ApplicationID, &c.VersionID, &c.Name, &c.Description,
 			&protoStr, &rawMap, &rawIn, &rawOut,
-			&rawPerms, &riskStr, &c.ConfirmationRequired, &c.Enabled, &statusStr,
+			&rawPerms, &riskStr, &c.ConfirmationRequired, &c.TimeoutMs, &c.RateLimitRPM, &c.Enabled, &statusStr,
 			&c.CreatedAt, &c.UpdatedAt,
 		); err != nil {
 			rows.Close()

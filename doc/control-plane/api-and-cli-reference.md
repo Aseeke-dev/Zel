@@ -53,7 +53,7 @@ All authenticated HTTP endpoints require `Authorization: Bearer zel_live_<api_ke
 | POST | `/v1/applications/{id}/import/mcp` | Owner/Maintainer | Runs MCP discovery over `streamable_http` or `sse` and persists disabled drafts. |
 | GET | `/v1/applications/{id}/capabilities` | Any member | Lists application capabilities, including drafts and disabled items. |
 | GET | `/v1/capabilities/{cap_id}` | Any member | Returns canonical metadata, execution mapping, and schemas. |
-| PATCH | `/v1/capabilities/{cap_id}` | Owner/Maintainer | Updates name, description, schema, permissions, risk, confirmation, or enablement. |
+| PATCH | `/v1/capabilities/{cap_id}` | Owner/Maintainer | Updates name, description, schema, permissions, risk, confirmation, timeout, rate limit, or enablement. `timeout_ms` must be 100–60000; `rate_limit_rpm` must be positive. Set `clear_rate_limit: true` to remove the optional rate limit. |
 
 ### Tenant-scoped Discovery Registry
 

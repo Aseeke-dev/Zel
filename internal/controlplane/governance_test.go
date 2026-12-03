@@ -79,12 +79,34 @@ paths:
 		c := raw.(map[string]any)
 		if c["name"] == "list_items" {
 			listItemsID = c["id"].(string)
+			if timeout := c["timeout_ms"]; timeout != float64(15000) {
+				t.Fatalf("newly imported capability timeout_ms = %v, want 15000", timeout)
+			}
 		}
+	}
+	if listItemsID == "" {
+		t.Fatal("expected imported list_items capability")
 	}
 
 	getCapResp, capDetail := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/capabilities/"+listItemsID, apiKey, nil, nil)
 	if getCapResp.StatusCode != http.StatusOK || capDetail["name"] != "list_items" {
 		t.Fatalf("GET capability failed: status=%d data=%v", getCapResp.StatusCode, capDetail)
+	}
+	if timeout := capDetail["timeout_ms"]; timeout != float64(15000) {
+		t.Fatalf("GET capability timeout_ms = %v, want 15000", timeout)
+	}
+
+	invalidTimeoutResp, _ := doJSON(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/capabilities/"+listItemsID, apiKey, nil, map[string]any{
+		"timeout_ms": 99,
+	})
+	if invalidTimeoutResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected invalid timeout_ms to be rejected, got %d", invalidTimeoutResp.StatusCode)
+	}
+	invalidRateLimitResp, _ := doJSON(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/capabilities/"+listItemsID, apiKey, nil, map[string]any{
+		"rate_limit_rpm": 0,
+	})
+	if invalidRateLimitResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected non-positive rate_limit_rpm to be rejected, got %d", invalidRateLimitResp.StatusCode)
 	}
 
 	patchResp, patchedCap := doJSON(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/capabilities/"+listItemsID, apiKey, nil, map[string]any{
@@ -92,9 +114,14 @@ paths:
 		"required_permissions": []string{"inventory:read"},
 		"risk_level":           "low",
 		"enabled":              true,
+		"timeout_ms":           30000,
+		"rate_limit_rpm":       120,
 	})
 	if patchResp.StatusCode != http.StatusOK || patchedCap["enabled"] != true || patchedCap["status"] != "approved" {
 		t.Fatalf("PATCH capability failed: status=%d data=%v", patchResp.StatusCode, patchedCap)
+	}
+	if patchedCap["timeout_ms"] != float64(30000) || patchedCap["rate_limit_rpm"] != float64(120) {
+		t.Fatalf("PATCH execution controls were not persisted: %v", patchedCap)
 	}
 
 	// 6. Publish v1 -> verify snapshot contains only `list_items`
@@ -110,13 +137,22 @@ paths:
 
 	// 7. Mutate capability description after publish and verify v1 snapshot remains immutable
 	_, _ = doJSON(t, ts.Client(), http.MethodPatch, ts.URL+"/v1/capabilities/"+listItemsID, apiKey, nil, map[string]any{
-		"description": "Modified v2 draft description",
+		"description":      "Modified v2 draft description",
+		"clear_rate_limit": true,
 	})
+	_, currentCap := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/capabilities/"+listItemsID, apiKey, nil, nil)
+	if _, exists := currentCap["rate_limit_rpm"]; exists {
+		t.Fatalf("expected clear_rate_limit to remove rate_limit_rpm, got %v", currentCap["rate_limit_rpm"])
+	}
 	_, versData := doJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/applications/"+appID+"/versions", apiKey, nil, nil)
 	v1Snap := versData["versions"].([]any)[0].(map[string]any)["snapshot"].(map[string]any)
-	v1CapDesc := v1Snap["capabilities"].([]any)[0].(map[string]any)["description"].(string)
+	v1Cap := v1Snap["capabilities"].([]any)[0].(map[string]any)
+	v1CapDesc := v1Cap["description"].(string)
 	if v1CapDesc != "Approved read-only warehouse item lookup" {
 		t.Fatalf("version 1 snapshot was mutated! got %q", v1CapDesc)
+	}
+	if v1Cap["timeout_ms"] != float64(30000) || v1Cap["rate_limit_rpm"] != float64(120) {
+		t.Fatalf("version 1 snapshot did not capture execution controls: %v", v1Cap)
 	}
 
 	// 8. Unpublish transitions app back to 'configured' while preserving historical versions

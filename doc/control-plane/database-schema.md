@@ -104,6 +104,8 @@ Protocol-independent operations discovered from OpenAPI or MCP.
 | `required_permissions` | JSONB | Required scopes/permissions. |
 | `risk_level` | TEXT | `low`, `medium`, or `high`. |
 | `confirmation_required`, `enabled` | BOOLEAN | Confirmation policy and explicit enablement (defaults false). |
+| `timeout_ms` | INTEGER | Execution timeout in milliseconds; defaults to 15000 and is constrained to 100–60000. |
+| `rate_limit_rpm` | INTEGER | Optional per-capability request limit per minute; when set, must be positive. |
 | `status` | TEXT | `draft`, `approved`, `active`, or `disabled`. |
 | `created_at`, `updated_at` | TIMESTAMPTZ | Audit timestamps. |
 

@@ -114,6 +114,9 @@ func TestDiscoverStreamableHTTP(t *testing.T) {
 		if c.Enabled || c.Status != capability.StatusDraft || c.SourceProtocol != "mcp" {
 			t.Fatalf("expected disabled MCP draft capability, got %+v", c)
 		}
+		if c.TimeoutMs != capability.DefaultTimeoutMs {
+			t.Fatalf("expected default timeout %dms for %q, got %dms", capability.DefaultTimeoutMs, c.Name, c.TimeoutMs)
+		}
 		byName[c.Name] = c
 	}
 

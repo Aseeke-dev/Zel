@@ -41,6 +41,12 @@ const (
 	RiskHigh   RiskLevel = "high"
 )
 
+const (
+	DefaultTimeoutMs = 15000
+	MinTimeoutMs     = 100
+	MaxTimeoutMs     = 60000
+)
+
 func (r RiskLevel) IsValid() bool {
 	return r == RiskLow || r == RiskMedium || r == RiskHigh
 }
@@ -129,6 +135,8 @@ type CanonicalCapability struct {
 	RequiredPermissions  []string         `json:"required_permissions"`
 	RiskLevel            RiskLevel        `json:"risk_level"`
 	ConfirmationRequired bool             `json:"confirmation_required"`
+	TimeoutMs            int              `json:"timeout_ms"`
+	RateLimitRPM         *int             `json:"rate_limit_rpm,omitempty"`
 	Enabled              bool             `json:"enabled"`
 	Status               CapabilityStatus `json:"status"`
 	CreatedAt            time.Time        `json:"created_at"`
@@ -281,6 +289,7 @@ func NormalizeFromREST(in RESTNormalizationInput, now time.Time) (CanonicalCapab
 		RequiredPermissions:  perms,
 		RiskLevel:            risk,
 		ConfirmationRequired: confirm,
+		TimeoutMs:            DefaultTimeoutMs,
 		Enabled:              false,
 		Status:               StatusDraft,
 		CreatedAt:            now,
@@ -333,6 +342,7 @@ func NormalizeFromMCP(in MCPNormalizationInput, now time.Time) (CanonicalCapabil
 		RequiredPermissions:  []string{},
 		RiskLevel:            risk,
 		ConfirmationRequired: confirm,
+		TimeoutMs:            DefaultTimeoutMs,
 		Enabled:              false,
 		Status:               StatusDraft,
 		CreatedAt:            now,
