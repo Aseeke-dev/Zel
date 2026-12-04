@@ -114,6 +114,7 @@ type ExecutionMapping struct {
 	// MCP-specific upstream mapping fields
 	MCPToolName        string `json:"mcp_tool_name,omitempty"`
 	MCPServerTransport string `json:"mcp_server_transport,omitempty"`
+	ReadOnlyHint       *bool  `json:"read_only_hint,omitempty"`
 
 	// Normalized parameter bindings and timeout policy
 	Parameters []ParameterSpec `json:"parameters,omitempty"`

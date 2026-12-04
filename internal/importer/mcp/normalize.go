@@ -116,6 +116,12 @@ func normalizeMCPTools(workspaceID, appID string, tools []DiscoveredTool, now ti
 			SourceProtocol: capability.SourceProtocol("mcp"),
 			ExecutionMapping: capability.ExecutionMapping{
 				MCPToolName: rawName,
+				ReadOnlyHint: func() *bool {
+					if tool.Annotations == nil {
+						return nil
+					}
+					return tool.Annotations.ReadOnlyHint
+				}(),
 			},
 			InputSchema:          inSchema,
 			OutputSchema:         map[string]any{},

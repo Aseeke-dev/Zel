@@ -210,6 +210,18 @@ func (h *Handler) HandleGetExecution(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) writeExecutionError(w http.ResponseWriter, reqID string, resp ExecuteResponse, err error) {
+	var inputValErr *InputValidationError
+	if errors.As(err, &inputValErr) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": map[string]any{
+				"code":       "invalid_input",
+				"message":    inputValErr.Error(),
+				"request_id": reqID,
+				"details":    inputValErr.Issues,
+			},
+		})
+		return
+	}
 	var rlErr *RateLimitError
 	if errors.As(err, &rlErr) {
 		secs := int(math.Ceil(rlErr.RetryAfter.Seconds()))

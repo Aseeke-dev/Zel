@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"net/mail"
 	"net/url"
 	"regexp"
@@ -17,7 +18,23 @@ var uuidRegex = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4
 // ValidationIssue describes a single field-level JSON Schema validation failure.
 type ValidationIssue struct {
 	Field   string `json:"field"`
+	Rule    string `json:"rule,omitempty"`
 	Message string `json:"message"`
+}
+
+type ValidationError struct {
+	Issues []ValidationIssue `json:"issues"`
+}
+
+func (e *ValidationError) Error() string {
+	if len(e.Issues) == 0 {
+		return "input validation failed"
+	}
+	parts := make([]string, 0, len(e.Issues))
+	for _, iss := range e.Issues {
+		parts = append(parts, fmt.Sprintf("%s: %s", iss.Field, iss.Message))
+	}
+	return "input validation failed: " + strings.Join(parts, "; ")
 }
 
 // SchemaValidationError collects all field-level input validation issues.
@@ -146,6 +163,22 @@ func ValidateInputAgainstSchema(schema map[string]any, input map[string]any) err
 	return nil
 }
 
+// ValidateInput validates runtime arguments and exposes structured rule diagnostics.
+func ValidateInput(schema map[string]any, input map[string]any) error {
+	if len(schema) == 0 {
+		return nil
+	}
+	if input == nil {
+		input = map[string]any{}
+	}
+	var issues []ValidationIssue
+	validateValue("$", schema, input, &issues)
+	if len(issues) > 0 {
+		return &ValidationError{Issues: issues}
+	}
+	return nil
+}
+
 func validateValue(path string, schema map[string]any, val any, issues *[]ValidationIssue) {
 	if val == nil {
 		if nullable, _ := schema["nullable"].(bool); nullable {
@@ -160,7 +193,7 @@ func validateValue(path string, schema map[string]any, val any, issues *[]Valida
 
 	if rawEnum, exists := schema["enum"]; exists {
 		if !matchesEnum(rawEnum, val) {
-			*issues = append(*issues, ValidationIssue{Field: path, Message: "value is not one of the allowed enum values"})
+			*issues = append(*issues, ValidationIssue{Field: path, Rule: "enum", Message: "value is not one of the allowed enum values"})
 			return
 		}
 	}
@@ -170,7 +203,7 @@ func validateValue(path string, schema map[string]any, val any, issues *[]Valida
 	case "object":
 		obj, ok := val.(map[string]any)
 		if !ok {
-			*issues = append(*issues, ValidationIssue{Field: path, Message: "expected object"})
+			*issues = append(*issues, ValidationIssue{Field: path, Rule: "type", Message: "expected object"})
 			return
 		}
 		validateObjectValue(path, schema, obj, issues)
@@ -178,7 +211,7 @@ func validateValue(path string, schema map[string]any, val any, issues *[]Valida
 	case "array":
 		arr, ok := toAnySlice(val)
 		if !ok {
-			*issues = append(*issues, ValidationIssue{Field: path, Message: "expected array"})
+			*issues = append(*issues, ValidationIssue{Field: path, Rule: "type", Message: "expected array"})
 			return
 		}
 		if itemSchema, ok := schema["items"].(map[string]any); ok {
@@ -190,7 +223,7 @@ func validateValue(path string, schema map[string]any, val any, issues *[]Valida
 	case "string":
 		str, ok := val.(string)
 		if !ok {
-			*issues = append(*issues, ValidationIssue{Field: path, Message: "expected string"})
+			*issues = append(*issues, ValidationIssue{Field: path, Rule: "type", Message: "expected string"})
 			return
 		}
 		validateStringConstraints(path, schema, str, issues)
@@ -198,7 +231,7 @@ func validateValue(path string, schema map[string]any, val any, issues *[]Valida
 	case "integer":
 		num, ok := asFloat64(val)
 		if !ok || math.Trunc(num) != num {
-			*issues = append(*issues, ValidationIssue{Field: path, Message: "expected integer"})
+			*issues = append(*issues, ValidationIssue{Field: path, Rule: "type", Message: "expected integer"})
 			return
 		}
 		validateNumberConstraints(path, schema, num, issues)
@@ -206,14 +239,14 @@ func validateValue(path string, schema map[string]any, val any, issues *[]Valida
 	case "number":
 		num, ok := asFloat64(val)
 		if !ok {
-			*issues = append(*issues, ValidationIssue{Field: path, Message: "expected number"})
+			*issues = append(*issues, ValidationIssue{Field: path, Rule: "type", Message: "expected number"})
 			return
 		}
 		validateNumberConstraints(path, schema, num, issues)
 
 	case "boolean":
 		if _, ok := val.(bool); !ok {
-			*issues = append(*issues, ValidationIssue{Field: path, Message: "expected boolean"})
+			*issues = append(*issues, ValidationIssue{Field: path, Rule: "type", Message: "expected boolean"})
 		}
 	}
 }
@@ -229,6 +262,7 @@ func validateObjectValue(path string, schema map[string]any, obj map[string]any,
 		if !exists || val == nil {
 			*issues = append(*issues, ValidationIssue{
 				Field:   joinFieldPath(path, reqField),
+				Rule:    "required",
 				Message: "is required",
 			})
 		}
@@ -246,6 +280,7 @@ func validateObjectValue(path string, schema map[string]any, obj map[string]any,
 				if _, declared := props[k]; !declared {
 					*issues = append(*issues, ValidationIssue{
 						Field:   joinFieldPath(path, k),
+						Rule:    "additionalProperties",
 						Message: "unexpected property is not allowed",
 					})
 				}
@@ -274,24 +309,30 @@ func validateObjectValue(path string, schema map[string]any, obj map[string]any,
 
 func validateStringConstraints(path string, schema map[string]any, val string, issues *[]ValidationIssue) {
 	if minLen, ok := asFloat64(schema["minLength"]); ok && float64(len([]rune(val))) < minLen {
-		*issues = append(*issues, ValidationIssue{Field: path, Message: fmt.Sprintf("length must be >= %d", int(minLen))})
+		*issues = append(*issues, ValidationIssue{Field: path, Rule: "minLength", Message: fmt.Sprintf("length must be >= %d", int(minLen))})
 	}
 	if maxLen, ok := asFloat64(schema["maxLength"]); ok && float64(len([]rune(val))) > maxLen {
-		*issues = append(*issues, ValidationIssue{Field: path, Message: fmt.Sprintf("length must be <= %d", int(maxLen))})
+		*issues = append(*issues, ValidationIssue{Field: path, Rule: "maxLength", Message: fmt.Sprintf("length must be <= %d", int(maxLen))})
 	}
 	if format, _ := schema["format"].(string); format != "" {
 		if !validStringFormat(format, val) {
-			*issues = append(*issues, ValidationIssue{Field: path, Message: fmt.Sprintf("must match format %q", format)})
+			*issues = append(*issues, ValidationIssue{Field: path, Rule: "format", Message: fmt.Sprintf("must match format %q", format)})
 		}
 	}
 }
 
 func validateNumberConstraints(path string, schema map[string]any, val float64, issues *[]ValidationIssue) {
 	if minVal, ok := asFloat64(schema["minimum"]); ok && val < minVal {
-		*issues = append(*issues, ValidationIssue{Field: path, Message: fmt.Sprintf("must be >= %v", minVal)})
+		*issues = append(*issues, ValidationIssue{Field: path, Rule: "minimum", Message: fmt.Sprintf("must be >= %v", minVal)})
 	}
 	if maxVal, ok := asFloat64(schema["maximum"]); ok && val > maxVal {
-		*issues = append(*issues, ValidationIssue{Field: path, Message: fmt.Sprintf("must be <= %v", maxVal)})
+		*issues = append(*issues, ValidationIssue{Field: path, Rule: "maximum", Message: fmt.Sprintf("must be <= %v", maxVal)})
+	}
+	if exMin, ok := asFloat64(schema["exclusiveMinimum"]); ok && val <= exMin {
+		*issues = append(*issues, ValidationIssue{Field: path, Rule: "exclusiveMinimum", Message: fmt.Sprintf("must be > %v", exMin)})
+	}
+	if exMax, ok := asFloat64(schema["exclusiveMaximum"]); ok && val >= exMax {
+		*issues = append(*issues, ValidationIssue{Field: path, Rule: "exclusiveMaximum", Message: fmt.Sprintf("must be < %v", exMax)})
 	}
 }
 
@@ -301,7 +342,10 @@ func validStringFormat(format, val string) bool {
 		_, err := time.Parse("2006-01-02", val)
 		return err == nil
 	case "date-time":
-		_, err := time.Parse(time.RFC3339, val)
+		if _, err := time.Parse(time.RFC3339, val); err == nil {
+			return true
+		}
+		_, err := time.Parse(time.RFC3339Nano, val)
 		return err == nil
 	case "email":
 		addr, err := mail.ParseAddress(val)
@@ -311,6 +355,12 @@ func validStringFormat(format, val string) bool {
 		return err == nil && u.Scheme != "" && u.Host != ""
 	case "uuid":
 		return uuidRegex.MatchString(val)
+	case "ipv4":
+		ip := net.ParseIP(val)
+		return ip != nil && ip.To4() != nil
+	case "ipv6":
+		ip := net.ParseIP(val)
+		return ip != nil && ip.To4() == nil && strings.Contains(val, ":")
 	default:
 		return true
 	}

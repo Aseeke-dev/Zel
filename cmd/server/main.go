@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	mcpadapter "zel/internal/adapter/mcp"
+	restadapter "zel/internal/adapter/rest"
 	"zel/internal/controlplane"
 	"zel/internal/database"
 	"zel/internal/gateway"
@@ -93,7 +95,10 @@ func main() {
 
 	gwLimiter := gateway.NewExecutionLimiter(gateway.DefaultWorkspaceExecutionRPM)
 	gwRouter := gateway.NewRouter()
-	gwEngine := gateway.NewEngine(pool, gwLimiter, gwRouter)
+	authInjector := gateway.NewAuthInjector()
+	gwRouter.RegisterProtocolAdapter(gateway.ProtocolREST, restadapter.NewAdapter(authInjector))
+	gwRouter.RegisterProtocolAdapter(gateway.ProtocolMCP, mcpadapter.NewExecutor(authInjector))
+	gwEngine := gateway.NewEngine(pool, gwLimiter, gwRouter, vaultSvc)
 	gwHandler := gateway.NewHandler(gwEngine)
 	gwHandler.RegisterRoutes(mux, protect)
 

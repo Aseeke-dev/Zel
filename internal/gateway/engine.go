@@ -90,6 +90,20 @@ type Engine struct {
 	injector *AuthInjector
 }
 
+// InputValidationError wraps ErrInvalidInput with structured JSON Schema field diagnostics.
+type InputValidationError struct {
+	Issues []capability.ValidationIssue `json:"issues"`
+}
+
+func (e *InputValidationError) Error() string {
+	ve := &capability.ValidationError{Issues: e.Issues}
+	return fmt.Sprintf("%s: %s", ErrInvalidInput.Error(), ve.Error())
+}
+
+func (e *InputValidationError) Unwrap() error {
+	return ErrInvalidInput
+}
+
 type redactedError struct {
 	message string
 	err     error
@@ -114,7 +128,7 @@ func scrubError(err error, secrets ...string) error {
 }
 
 // NewEngine constructs a PostgreSQL-backed Execution Gateway engine.
-func NewEngine(pool *pgxpool.Pool, limiter *ExecutionLimiter, router *Router) *Engine {
+func NewEngine(pool *pgxpool.Pool, limiter *ExecutionLimiter, router *Router, vaultServices ...*vault.Service) *Engine {
 	if limiter == nil {
 		limiter = NewExecutionLimiter(DefaultWorkspaceExecutionRPM)
 	}
@@ -122,7 +136,9 @@ func NewEngine(pool *pgxpool.Pool, limiter *ExecutionLimiter, router *Router) *E
 		router = NewRouter()
 	}
 	var custody *CredentialCustody
-	if cipher, cipherErr := crypto.NewCipherFromEnv(os.Getenv("ZEL_ENCRYPTION_KEY")); cipherErr == nil {
+	if len(vaultServices) > 0 && vaultServices[0] != nil {
+		custody = NewCredentialCustody(vaultServices[0])
+	} else if cipher, cipherErr := crypto.NewCipherFromEnv(os.Getenv("ZEL_ENCRYPTION_KEY")); cipherErr == nil {
 		vaultSvc := vault.NewService(pool, cipher)
 		custody = NewCredentialCustody(vaultSvc)
 	}
@@ -189,6 +205,14 @@ func (e *Engine) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 	})
 	if err != nil {
 		return ExecuteResponse{}, err
+	}
+
+	if valErr := capability.ValidateInput(target.Capability.InputSchema, args); valErr != nil {
+		var schemaErr *capability.ValidationError
+		if errors.As(valErr, &schemaErr) {
+			return ExecuteResponse{}, &InputValidationError{Issues: schemaErr.Issues}
+		}
+		return ExecuteResponse{}, fmt.Errorf("%w: %v", ErrInvalidInput, valErr)
 	}
 
 	now := time.Now().UTC()
