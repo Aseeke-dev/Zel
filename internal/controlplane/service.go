@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"zel/internal/netguard"
 	"zel/internal/vault"
 )
@@ -22,11 +23,19 @@ type Service struct {
 	repo    Repository
 	vault   *vault.Service
 	netOpts netguard.Options
+	pool    *pgxpool.Pool
 }
 
 // NewService constructs a control plane Service backed by Repository.
-func NewService(repo Repository) *Service {
-	return &Service{repo: repo}
+func NewService(repo any) *Service {
+	s := &Service{}
+	if r, ok := repo.(Repository); ok {
+		s.repo = r
+	}
+	if p, ok := repo.(*pgxpool.Pool); ok {
+		s.pool = p
+	}
+	return s
 }
 
 // HashAPIKey produces a deterministic SHA-256 hex digest of a raw bearer token.

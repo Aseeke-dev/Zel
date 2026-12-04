@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
 	"zel/internal/capability"
+	"zel/internal/crypto"
+	"zel/internal/redact"
+	"zel/internal/vault"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -82,6 +86,31 @@ type Engine struct {
 	store    ExecutionRepository
 	limiter  *ExecutionLimiter
 	router   *Router
+	custody  *CredentialCustody
+	injector *AuthInjector
+}
+
+type redactedError struct {
+	message string
+	err     error
+}
+
+func (e *redactedError) Error() string {
+	return e.message
+}
+
+func (e *redactedError) Unwrap() error {
+	return e.err
+}
+
+func scrubError(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	return &redactedError{
+		message: redact.String(err.Error(), secrets...),
+		err:     err,
+	}
 }
 
 // NewEngine constructs a PostgreSQL-backed Execution Gateway engine.
@@ -92,11 +121,18 @@ func NewEngine(pool *pgxpool.Pool, limiter *ExecutionLimiter, router *Router) *E
 	if router == nil {
 		router = NewRouter()
 	}
+	var custody *CredentialCustody
+	if cipher, cipherErr := crypto.NewCipherFromEnv(os.Getenv("ZEL_ENCRYPTION_KEY")); cipherErr == nil {
+		vaultSvc := vault.NewService(pool, cipher)
+		custody = NewCredentialCustody(vaultSvc)
+	}
 	return &Engine{
 		resolver: NewResolver(pool),
 		store:    NewExecutionStore(pool),
 		limiter:  limiter,
 		router:   router,
+		custody:  custody,
+		injector: NewAuthInjector(),
 	}
 }
 
@@ -218,6 +254,36 @@ func (e *Engine) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 	execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 
+	var (
+		decryptedCred vault.DecryptedCredential
+		activeSecrets []string
+	)
+	if e.custody != nil {
+		resolvedCred, credErr := e.custody.ResolveConnectionCredential(execCtx, target)
+		if credErr != nil {
+			status, errCode, errMsg, upstreamStatus, wrappedErr := classifyExecutionError(execCtx, credErr, timeoutMs)
+			errMsg = redact.String(errMsg)
+			_ = e.store.Complete(ctx, execID, target.WorkspaceID, status, upstreamStatus, 0, &errCode, &errMsg)
+			if wrappedErr != nil {
+				wrappedErr = scrubError(wrappedErr)
+			}
+			return ExecuteResponse{
+				ExecutionID:     execID,
+				RequestID:       req.RequestID,
+				WorkspaceID:     target.WorkspaceID,
+				ApplicationID:   target.ApplicationID,
+				ApplicationSlug: target.ApplicationSlug,
+				VersionID:       target.VersionID,
+				CapabilityID:    target.Capability.ID,
+				CapabilityName:  target.Capability.Name,
+				Mode:            mode,
+				Status:          status,
+			}, wrappedErr
+		}
+		decryptedCred = resolvedCred
+		activeSecrets = ExtractSecretValues(resolvedCred)
+	}
+
 	inv := Invocation{
 		ExecutionID:   execID,
 		RequestID:     req.RequestID,
@@ -227,6 +293,8 @@ func (e *Engine) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 		Mode:          mode,
 		Capability:    target.Capability,
 		Connection:    target.Connection,
+		Credential:    decryptedCred,
+		ActiveSecrets: activeSecrets,
 		Arguments:     args,
 		ActorType:     actorType,
 		ActorID:       req.ActorID,
@@ -239,6 +307,10 @@ func (e *Engine) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 
 	if routeErr != nil {
 		status, errCode, errMsg, upstreamStatus, wrappedErr := classifyExecutionError(execCtx, routeErr, timeoutMs)
+		errMsg = redact.String(errMsg, activeSecrets...)
+		if wrappedErr != nil {
+			wrappedErr = scrubError(wrappedErr, activeSecrets...)
+		}
 		_ = e.store.Complete(ctx, execID, target.WorkspaceID, status, upstreamStatus, latencyMs, &errCode, &errMsg)
 
 		return ExecuteResponse{
@@ -315,6 +387,15 @@ func classifyExecutionError(execCtx context.Context, err error, timeoutMs int) (
 		return StatusTimedOut, "upstream_timeout", msg, upstreamStatus, fmt.Errorf("%w: %s", ErrUpstreamTimeout, msg)
 	}
 
+	if errors.Is(err, ErrCredentialRevoked) {
+		return StatusDenied, "credential_revoked", err.Error(), upstreamStatus, err
+	}
+	if errors.Is(err, ErrConnectionMissing) {
+		return StatusFailed, "connection_missing", err.Error(), upstreamStatus, err
+	}
+	if errors.Is(err, ErrInvalidInput) {
+		return StatusFailed, "invalid_input", err.Error(), upstreamStatus, err
+	}
 	if errors.Is(err, ErrConnectorUnavailable) {
 		return StatusFailed, "connector_unavailable", err.Error(), upstreamStatus, err
 	}

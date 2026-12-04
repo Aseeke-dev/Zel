@@ -226,6 +226,77 @@ type ConfigureConnectionInput struct {
 	CredentialID string         `json:"credential_id,omitempty"`
 }
 
+// UpsertConnectionInput is the direct service convenience form used by internal callers.
+type UpsertConnectionInput struct {
+	Protocol     string
+	Transport    string
+	BaseURL      string
+	AuthType     string
+	AuthConfig   map[string]any
+	CredentialID *string
+	NetworkMode  string
+}
+
+// UpsertConnection configures or replaces an application connection.
+func (s *Service) UpsertConnection(ctx context.Context, workspaceID, appID, developerID string, in UpsertConnectionInput) (Connection, error) {
+	if s.pool != nil {
+		protocol := strings.ToLower(strings.TrimSpace(in.Protocol))
+		if protocol == "" {
+			protocol = "rest"
+		}
+		transport := strings.ToLower(strings.TrimSpace(in.Transport))
+		if transport == "" {
+			transport = "http"
+		}
+		authType := strings.ToLower(strings.TrimSpace(in.AuthType))
+		if authType == "" {
+			authType = "none"
+		}
+		connID, err := NewID("conn")
+		if err != nil {
+			return Connection{}, err
+		}
+		authConfig := in.AuthConfig
+		if authConfig == nil {
+			authConfig = map[string]any{}
+		}
+		now := time.Now().UTC()
+		pg := &PostgresStore{pool: s.pool}
+		return pg.UpsertConnection(ctx, workspaceID, developerID, Connection{
+			ID:            connID,
+			WorkspaceID:   workspaceID,
+			ApplicationID: appID,
+			Protocol:      protocol,
+			Transport:     transport,
+			BaseURL:       strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"),
+			NetworkMode:   "public",
+			AuthType:      authType,
+			AuthConfig:    authConfig,
+			CredentialID:  in.CredentialID,
+			HealthStatus:  "unknown",
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		})
+	}
+	authConfig := in.AuthConfig
+	credentialID := ""
+	if in.CredentialID != nil {
+		credentialID = *in.CredentialID
+	}
+	view, err := s.ConfigureConnection(ctx, workspaceID, developerID, appID, ConfigureConnectionInput{
+		Protocol:     in.Protocol,
+		Transport:    in.Transport,
+		BaseURL:      in.BaseURL,
+		AuthType:     in.AuthType,
+		AuthConfig:   authConfig,
+		CredentialID: credentialID,
+	})
+	if err != nil {
+		return Connection{}, err
+	}
+	return view.Connection, nil
+}
+
 func (s *Service) ConfigureConnection(ctx context.Context, workspaceID, developerID, appID string, in ConfigureConnectionInput) (ConnectionView, error) {
 	pg, err := s.pgStore()
 	if err != nil {
@@ -330,9 +401,26 @@ func (s *Service) ConfigureConnection(ctx context.Context, workspaceID, develope
 		UpdatedAt:     now,
 	}
 
+	var oldConn Connection
+	if existing, err := pg.GetConnection(ctx, workspaceID, developerID, appID); err == nil {
+		oldConn = existing
+	}
 	saved, err := pg.UpsertConnection(ctx, workspaceID, developerID, conn)
 	if err != nil {
 		return ConnectionView{}, err
+	}
+	if s.vault != nil {
+		oldCredential := ""
+		if oldConn.CredentialID != nil {
+			oldCredential = *oldConn.CredentialID
+		}
+		newCredential := ""
+		if saved.CredentialID != nil {
+			newCredential = *saved.CredentialID
+		}
+		if oldCredential != newCredential || oldConn.AuthType != saved.AuthType {
+			s.vault.InvalidateApplication(workspaceID, appID)
+		}
 	}
 
 	_ = pg.RecordAuditEvent(ctx, AuditEvent{

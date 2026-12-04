@@ -69,6 +69,15 @@ func NewCipherFromEnv(rawKey string) (*Cipher, error) {
 	return nil, ErrInvalidKeyLength
 }
 
+// NewCipherFromHex constructs a Cipher from a 64-character hexadecimal key.
+func NewCipherFromHex(rawKey string) (*Cipher, error) {
+	decoded, err := hex.DecodeString(strings.TrimSpace(rawKey))
+	if err != nil || len(decoded) != keyByteLength {
+		return nil, ErrInvalidKeyLength
+	}
+	return NewCipherFromKey(decoded)
+}
+
 // EncryptString encrypts plaintext with a fresh random 12-byte nonce and returns
 // base64(nonce || ciphertext || tag).
 func (c *Cipher) EncryptString(plaintext string) (string, error) {
@@ -96,4 +105,18 @@ func (c *Cipher) DecryptString(encoded string) (string, error) {
 		return "", ErrDecryptionFailed
 	}
 	return string(plaintext), nil
+}
+
+// Encrypt provides a byte-oriented compatibility method for vault integrations.
+func (c *Cipher) Encrypt(plaintext []byte) (string, error) {
+	return c.EncryptString(string(plaintext))
+}
+
+// Decrypt provides a byte-oriented compatibility method for vault integrations.
+func (c *Cipher) Decrypt(encoded string) ([]byte, error) {
+	plaintext, err := c.DecryptString(encoded)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(plaintext), nil
 }

@@ -8,6 +8,8 @@ import (
 	"sync"
 
 	"zel/internal/capability"
+
+	"zel/internal/vault"
 )
 
 const (
@@ -37,6 +39,8 @@ type Invocation struct {
 	Mode          ExecutionMode
 	Capability    capability.CanonicalCapability
 	Connection    ResolvedConnection
+	Credential    vault.DecryptedCredential
+	ActiveSecrets []string
 	Arguments     map[string]any
 	ActorType     string
 	ActorID       string

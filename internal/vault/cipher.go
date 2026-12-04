@@ -91,3 +91,12 @@ func (c *Cipher) Decrypt(ciphertext string) ([]byte, error) {
 	}
 	return plaintext, nil
 }
+
+// DecryptString verifies and decrypts a ciphertext envelope, returning plaintext as a string.
+func (c *Cipher) DecryptString(ciphertext string) (string, error) {
+	plaintext, err := c.Decrypt(ciphertext)
+	if err != nil {
+		return "", err
+	}
+	return string(plaintext), nil
+}

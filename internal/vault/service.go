@@ -19,6 +19,8 @@ var (
 	ErrInvalidCredential  = errors.New("invalid credential")
 	ErrCredentialNotFound = errors.New("credential not found")
 	ErrCredentialRevoked  = errors.New("credential has been revoked")
+	ErrInvalidInput       = errors.New("invalid input")
+	ErrNotFound           = ErrCredentialNotFound
 )
 
 // CredentialType enumerates supported upstream authentication credential formats.
@@ -86,7 +88,9 @@ type DecryptedCredential struct {
 	ApplicationID  string
 	VaultRef       string
 	CredentialType CredentialType
+	KeyHint        string
 	Secret         SecretPayload
+	Payload        SecretPayload
 }
 
 // StoreCredentialInput defines inputs for registering a new upstream secret in the vault.
@@ -97,17 +101,34 @@ type StoreCredentialInput struct {
 	Secret         SecretPayload
 }
 
+type StoreInput struct {
+	CredentialType CredentialType
+	Payload        SecretPayload
+}
+
 // Service manages tenant-isolated encrypted credentials and vault:// references.
 type Service struct {
 	pool   *pgxpool.Pool
-	cipher *Cipher
+	cipher vaultCipher
+	cache  *credentialCache
+}
+
+type vaultCipher interface {
+	Encrypt([]byte) (string, error)
+	Decrypt(string) ([]byte, error)
+	DecryptString(string) (string, error)
 }
 
 // NewService constructs a Credential Vault service backed by PostgreSQL and an AES-256-GCM Cipher.
-func NewService(pool *pgxpool.Pool, cipher *Cipher) *Service {
+func NewService(pool *pgxpool.Pool, cipher any) *Service {
+	var cipherImpl vaultCipher
+	if c, ok := cipher.(vaultCipher); ok {
+		cipherImpl = c
+	}
 	return &Service{
 		pool:   pool,
-		cipher: cipher,
+		cipher: cipherImpl,
+		cache:  newCredentialCache(DefaultCacheTTL),
 	}
 }
 
@@ -320,6 +341,7 @@ func (s *Service) Rotate(ctx context.Context, workspaceID, applicationID, creden
 		return CredentialSummary{}, mapVaultDBError(err)
 	}
 
+	s.InvalidateCredential(workspaceID, credentialID)
 	existing.KeyHint = newHint
 	existing.RotatedAt = &now
 	existing.UpdatedAt = now
@@ -340,6 +362,7 @@ func (s *Service) Revoke(ctx context.Context, workspaceID, applicationID, creden
 	if tag.RowsAffected() == 0 {
 		return ErrCredentialNotFound
 	}
+	s.InvalidateCredential(workspaceID, credentialID)
 	return nil
 }
 
@@ -370,8 +393,151 @@ func (s *Service) ResolveForExecution(ctx context.Context, workspaceID, vaultRef
 	if err := json.Unmarshal(plainBytes, &out.Secret); err != nil {
 		return DecryptedCredential{}, fmt.Errorf("unmarshal decrypted secret: %w", err)
 	}
+	out.Payload = out.Secret
 	out.CredentialType = CredentialType(credType)
 	return out, nil
+}
+
+// StoreCredential is a convenience wrapper for execution and gateway tests.
+func (s *Service) StoreCredential(ctx context.Context, workspaceID, applicationID string, in StoreInput) (CredentialSummary, error) {
+	payload := in.Payload
+	return s.Store(ctx, StoreCredentialInput{
+		WorkspaceID:    workspaceID,
+		ApplicationID:  applicationID,
+		CredentialType: in.CredentialType,
+		Secret:         payload,
+	})
+}
+
+// RotateCredential rotates a credential and immediately purges its execution cache entry.
+func (s *Service) RotateCredential(ctx context.Context, workspaceID, applicationID, credentialID string, newSecret SecretPayload) (CredentialSummary, error) {
+	return s.Rotate(ctx, workspaceID, applicationID, credentialID, newSecret)
+}
+
+// RevokeCredential revokes a credential and immediately purges its execution cache entry.
+func (s *Service) RevokeCredential(ctx context.Context, workspaceID, applicationID, credentialID string) (CredentialSummary, error) {
+	summary, err := s.GetMetadata(ctx, workspaceID, applicationID, credentialID)
+	if err != nil {
+		return CredentialSummary{}, err
+	}
+	if err := s.Revoke(ctx, workspaceID, applicationID, credentialID); err != nil {
+		return CredentialSummary{}, err
+	}
+	return summary, nil
+}
+
+// InvalidateCredential evicts a single credential from the in-memory execution cache.
+func (s *Service) InvalidateCredential(workspaceID, credentialID string) {
+	if s.cache != nil {
+		s.cache.delete(workspaceID, credentialID)
+	}
+}
+
+// InvalidateApplication evicts all cached credentials belonging to an application.
+func (s *Service) InvalidateApplication(workspaceID, applicationID string) {
+	if s.cache != nil {
+		s.cache.deleteByApplication(workspaceID, applicationID)
+	}
+}
+
+// ResolveForGatewayExecution verifies execution-time credential and connection state.
+func (s *Service) ResolveForGatewayExecution(
+	ctx context.Context,
+	workspaceID, applicationID, connectionID, credentialID string,
+) (DecryptedCredential, error) {
+	if workspaceID == "" || applicationID == "" || connectionID == "" || credentialID == "" {
+		return DecryptedCredential{}, fmt.Errorf("%w: workspace_id, application_id, connection_id, and credential_id are required", ErrInvalidInput)
+	}
+
+	if s.cache != nil {
+		if cached, ok := s.cache.get(workspaceID, credentialID); ok {
+			if cached.ApplicationID == applicationID {
+				return cached, nil
+			}
+		}
+	}
+
+	var (
+		vaultRef         string
+		credType         string
+		encryptedPayload string
+		keyHint          string
+		revokedAt        *time.Time
+		appStatus        string
+		connCredID       *string
+		connBaseURL      string
+	)
+
+	err := s.pool.QueryRow(ctx, `
+		SELECT
+			cred.vault_ref,
+			cred.credential_type,
+			cred.encrypted_payload,
+			cred.key_hint,
+			cred.revoked_at,
+			app.status,
+			conn.credential_id,
+			conn.base_url
+		FROM credentials cred
+		JOIN applications app
+			ON app.id = cred.application_id AND app.workspace_id = cred.workspace_id
+		JOIN connections conn
+			ON conn.id = $3 AND conn.application_id = app.id AND conn.workspace_id = app.workspace_id
+		WHERE cred.workspace_id = $1
+		  AND cred.application_id = $2
+		  AND cred.id = $4
+	`, workspaceID, applicationID, connectionID, credentialID).Scan(
+		&vaultRef,
+		&credType,
+		&encryptedPayload,
+		&keyHint,
+		&revokedAt,
+		&appStatus,
+		&connCredID,
+		&connBaseURL,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return DecryptedCredential{}, ErrNotFound
+		}
+		return DecryptedCredential{}, fmt.Errorf("resolve gateway credential %s: %w", credentialID, err)
+	}
+
+	if revokedAt != nil {
+		return DecryptedCredential{}, ErrCredentialRevoked
+	}
+	if appStatus == "disabled" {
+		return DecryptedCredential{}, fmt.Errorf("%w: parent application is disabled", ErrInvalidInput)
+	}
+	if connBaseURL == "" || connCredID == nil || *connCredID != credentialID {
+		return DecryptedCredential{}, fmt.Errorf("%w: credential %s is not bound to active connection %s", ErrInvalidInput, credentialID, connectionID)
+	}
+
+	plaintext, err := s.cipher.DecryptString(encryptedPayload)
+	if err != nil {
+		return DecryptedCredential{}, fmt.Errorf("decrypt credential %s: %w", credentialID, err)
+	}
+
+	var payload SecretPayload
+	if err := json.Unmarshal([]byte(plaintext), &payload); err != nil {
+		return DecryptedCredential{}, fmt.Errorf("unmarshal decrypted credential %s: %w", credentialID, err)
+	}
+
+	decrypted := DecryptedCredential{
+		ID:             credentialID,
+		WorkspaceID:    workspaceID,
+		ApplicationID:  applicationID,
+		VaultRef:       vaultRef,
+		CredentialType: CredentialType(credType),
+		KeyHint:        keyHint,
+		Secret:         payload,
+		Payload:        payload,
+	}
+
+	if s.cache != nil {
+		s.cache.set(workspaceID, credentialID, decrypted)
+	}
+	return decrypted, nil
 }
 
 func mapVaultDBError(err error) error {
