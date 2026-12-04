@@ -9,12 +9,14 @@ type contextKey string
 const tenantContextKey contextKey = "zel_tenant_context"
 
 type TenantContext struct {
-	DeveloperID string
-	WorkspaceID string
-	Developer   Developer
-	Workspace   Workspace
-	Role        WorkspaceRole
-	Quotas      TenantQuotas
+	DeveloperID   string
+	WorkspaceID   string
+	Developer     Developer
+	Workspace     Workspace
+	Role          WorkspaceRole
+	Quotas        TenantQuotas
+	APIKeyID      string
+	GrantedScopes []string
 }
 
 func WithTenant(ctx context.Context, tc TenantContext) context.Context {

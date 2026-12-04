@@ -27,16 +27,22 @@ type DeveloperInfo struct {
 }
 
 type TenantContext struct {
-	Workspace WorkspaceInfo
-	Developer DeveloperInfo
+	Workspace     WorkspaceInfo
+	Developer     DeveloperInfo
+	Role          controlplane.WorkspaceRole
+	APIKeyID      string
+	GrantedScopes []string
 }
 
 func WithTenant(ctx context.Context, tc TenantContext) context.Context {
 	return controlplane.WithTenant(ctx, controlplane.TenantContext{
-		WorkspaceID: tc.Workspace.ID,
-		DeveloperID: tc.Developer.ID,
-		Workspace:   controlplane.Workspace{ID: tc.Workspace.ID},
-		Developer:   controlplane.Developer{ID: tc.Developer.ID},
+		WorkspaceID:   tc.Workspace.ID,
+		DeveloperID:   tc.Developer.ID,
+		Workspace:     controlplane.Workspace{ID: tc.Workspace.ID},
+		Developer:     controlplane.Developer{ID: tc.Developer.ID},
+		Role:          tc.Role,
+		APIKeyID:      tc.APIKeyID,
+		GrantedScopes: tc.GrantedScopes,
 	})
 }
 
@@ -46,8 +52,11 @@ func TenantFromContext(ctx context.Context) (TenantContext, bool) {
 		return TenantContext{}, false
 	}
 	return TenantContext{
-		Workspace: WorkspaceInfo{ID: tc.Workspace.ID},
-		Developer: DeveloperInfo{ID: tc.Developer.ID},
+		Workspace:     WorkspaceInfo{ID: tc.Workspace.ID},
+		Developer:     DeveloperInfo{ID: tc.Developer.ID},
+		Role:          tc.Role,
+		APIKeyID:      tc.APIKeyID,
+		GrantedScopes: tc.GrantedScopes,
 	}, true
 }
 
@@ -88,7 +97,7 @@ func TenantAuth(svc *controlplane.Service) func(http.Handler) http.Handler {
 				targetWorkspaceID = strings.TrimSpace(r.Header.Get("X-Workspace-ID"))
 			}
 
-			dev, ws, member, err := svc.AuthenticateToken(r.Context(), rawKey, targetWorkspaceID, targetSlug)
+			dev, ws, member, apiKey, err := svc.AuthenticateTokenWithAPIKey(r.Context(), rawKey, targetWorkspaceID, targetSlug)
 			if err != nil {
 				switch {
 				case errors.Is(err, controlplane.ErrUnauthorized):
@@ -102,12 +111,14 @@ func TenantAuth(svc *controlplane.Service) func(http.Handler) http.Handler {
 			}
 
 			tc := controlplane.TenantContext{
-				DeveloperID: dev.ID,
-				WorkspaceID: ws.ID,
-				Developer:   dev,
-				Workspace:   ws,
-				Role:        member.Role,
-				Quotas:      ws.Quotas,
+				DeveloperID:   dev.ID,
+				WorkspaceID:   ws.ID,
+				Developer:     dev,
+				Workspace:     ws,
+				Role:          member.Role,
+				Quotas:        ws.Quotas,
+				APIKeyID:      apiKey.ID,
+				GrantedScopes: apiKey.Scopes,
 			}
 			ctx := controlplane.WithTenant(r.Context(), tc)
 			next.ServeHTTP(w, r.WithContext(ctx))

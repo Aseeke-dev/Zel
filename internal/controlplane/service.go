@@ -153,22 +153,32 @@ func (s *Service) OnboardDeveloper(ctx context.Context, in OnboardInput) (Onboar
 
 // AuthenticateToken validates a bearer token and resolves its workspace (or requested override).
 func (s *Service) AuthenticateToken(ctx context.Context, rawToken, requestedWorkspaceID, requestedWorkspaceSlug string) (Developer, Workspace, WorkspaceMember, error) {
+	dev, workspace, member, _, err := s.AuthenticateTokenWithAPIKey(ctx, rawToken, requestedWorkspaceID, requestedWorkspaceSlug)
+	return dev, workspace, member, err
+}
+
+// AuthenticateTokenWithAPIKey also returns the validated key metadata needed by
+// downstream policy enforcement.
+func (s *Service) AuthenticateTokenWithAPIKey(ctx context.Context, rawToken, requestedWorkspaceID, requestedWorkspaceSlug string) (Developer, Workspace, WorkspaceMember, APIKey, error) {
 	rawToken = strings.TrimSpace(rawToken)
 	if rawToken == "" {
-		return Developer{}, Workspace{}, WorkspaceMember{}, ErrUnauthorized
+		return Developer{}, Workspace{}, WorkspaceMember{}, APIKey{}, ErrUnauthorized
 	}
 
 	key, err := s.repo.GetAPIKeyByHash(ctx, HashAPIKey(rawToken))
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return Developer{}, Workspace{}, WorkspaceMember{}, ErrUnauthorized
+			return Developer{}, Workspace{}, WorkspaceMember{}, APIKey{}, ErrUnauthorized
 		}
-		return Developer{}, Workspace{}, WorkspaceMember{}, err
+		return Developer{}, Workspace{}, WorkspaceMember{}, APIKey{}, err
+	}
+	if key.RevokedAt != nil {
+		return Developer{}, Workspace{}, WorkspaceMember{}, APIKey{}, ErrUnauthorized
 	}
 
 	dev, err := s.repo.GetDeveloperByID(ctx, key.DeveloperID)
 	if err != nil {
-		return Developer{}, Workspace{}, WorkspaceMember{}, err
+		return Developer{}, Workspace{}, WorkspaceMember{}, APIKey{}, err
 	}
 
 	targetWorkspaceID := key.WorkspaceID
@@ -176,9 +186,9 @@ func (s *Service) AuthenticateToken(ctx context.Context, rawToken, requestedWork
 		wsBySlug, err := s.repo.GetWorkspaceBySlug(ctx, requestedWorkspaceSlug)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
-				return Developer{}, Workspace{}, WorkspaceMember{}, ErrForbidden
+				return Developer{}, Workspace{}, WorkspaceMember{}, APIKey{}, ErrForbidden
 			}
-			return Developer{}, Workspace{}, WorkspaceMember{}, err
+			return Developer{}, Workspace{}, WorkspaceMember{}, APIKey{}, err
 		}
 		targetWorkspaceID = wsBySlug.ID
 	} else if requestedWorkspaceID != "" {
@@ -188,17 +198,17 @@ func (s *Service) AuthenticateToken(ctx context.Context, rawToken, requestedWork
 	member, err := s.repo.GetWorkspaceMembership(ctx, targetWorkspaceID, dev.ID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return Developer{}, Workspace{}, WorkspaceMember{}, ErrForbidden
+			return Developer{}, Workspace{}, WorkspaceMember{}, APIKey{}, ErrForbidden
 		}
-		return Developer{}, Workspace{}, WorkspaceMember{}, err
+		return Developer{}, Workspace{}, WorkspaceMember{}, APIKey{}, err
 	}
 
 	ws, err := s.repo.GetWorkspaceByID(ctx, targetWorkspaceID)
 	if err != nil {
-		return Developer{}, Workspace{}, WorkspaceMember{}, err
+		return Developer{}, Workspace{}, WorkspaceMember{}, APIKey{}, err
 	}
 
-	return dev, ws, member, nil
+	return dev, ws, member, key, nil
 }
 
 func (s *Service) DeleteCurrentWorkspace(ctx context.Context, workspaceID, developerID string) error {

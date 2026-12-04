@@ -59,6 +59,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runExecCmd(args[1:])
 	case "executions":
 		return runExecutionsCmd(args[1:])
+	case "mcp":
+		return runMCPCmd(args[1:])
 	default:
 		printRootUsage(stderr)
 		return fmt.Errorf("unknown command %q", args[0])
@@ -82,6 +84,7 @@ Core Commands:
   registry          Query the tenant-scoped discovery registry (list, apps)
   exec              Execute a capability
   executions        List or inspect execution history
+  mcp               Inspect agent-facing MCP endpoints and authorized tools
   version           Print CLI version`)
 }
 

@@ -108,3 +108,36 @@ func TestPolicyEngineFailClosedOrderAndHITLConfirmation(t *testing.T) {
 		t.Fatalf("expected insufficient role in test mode, got %v", err)
 	}
 }
+
+func TestAPIKeyScopesCannotBeExpandedByCallerContext(t *testing.T) {
+	engine := policy.NewEngineWithAuthorizer(&stubAuthorizer{
+		role:   "owner",
+		scopes: []string{"orders:read"},
+	})
+	actor := policy.ActorContext{
+		WorkspaceID:   "ws_1",
+		ActorType:     "developer",
+		ActorID:       "dev_1",
+		APIKeyID:      "key_1",
+		Role:          "owner",
+		GrantedScopes: []string{"*"},
+	}
+
+	target := policy.TargetContext{
+		AppStatus: "published",
+		Mode:      "live",
+		Capability: capability.CanonicalCapability{
+			Name:                "read_order",
+			Enabled:             true,
+			RequiredPermissions: []string{"orders:read"},
+		},
+	}
+	if _, err := engine.Evaluate(context.Background(), actor, target); err != nil {
+		t.Fatalf("API key's granted scope should allow the operation: %v", err)
+	}
+
+	target.Capability.RequiredPermissions = []string{"orders:write"}
+	if _, err := engine.Evaluate(context.Background(), actor, target); !errors.Is(err, policy.ErrInsufficientScope) {
+		t.Fatalf("caller context must not expand API-key scopes, got %v", err)
+	}
+}

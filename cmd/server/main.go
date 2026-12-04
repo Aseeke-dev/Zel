@@ -16,6 +16,7 @@ import (
 	"zel/internal/controlplane"
 	"zel/internal/database"
 	"zel/internal/gateway"
+	"zel/internal/mcpserver"
 	"zel/internal/middleware"
 	"zel/internal/netguard"
 	"zel/internal/policy"
@@ -109,6 +110,9 @@ func main() {
 	)
 	gwHandler := gateway.NewHandler(gwEngine)
 	gwHandler.RegisterRoutes(mux, protect)
+
+	mcpHandler := mcpserver.NewHandler(pool, gwEngine)
+	mcpHandler.RegisterRoutes(mux, protect)
 
 	srv := &http.Server{
 		Addr:              ":" + port,

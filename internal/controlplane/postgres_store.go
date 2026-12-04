@@ -153,13 +153,19 @@ func (s *PostgresStore) GetWorkspaceBySlug(ctx context.Context, slug string) (Wo
 
 func (s *PostgresStore) GetAPIKeyByHash(ctx context.Context, keyHash string) (APIKey, error) {
 	var key APIKey
+	var scopesRaw []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, workspace_id, developer_id, key_hash, prefix, created_at
+		SELECT id, workspace_id, developer_id, key_hash, prefix, scopes, revoked_at, created_at
 		FROM api_keys
 		WHERE key_hash = $1
-	`, keyHash).Scan(&key.ID, &key.WorkspaceID, &key.DeveloperID, &key.KeyHash, &key.Prefix, &key.CreatedAt)
+	`, keyHash).Scan(&key.ID, &key.WorkspaceID, &key.DeveloperID, &key.KeyHash, &key.Prefix, &scopesRaw, &key.RevokedAt, &key.CreatedAt)
 	if err != nil {
 		return APIKey{}, mapDBError(err)
+	}
+	if len(scopesRaw) > 0 {
+		if err := json.Unmarshal(scopesRaw, &key.Scopes); err != nil {
+			return APIKey{}, fmt.Errorf("decode API key scopes: %w", err)
+		}
 	}
 	return key, nil
 }

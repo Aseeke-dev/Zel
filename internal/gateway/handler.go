@@ -122,7 +122,9 @@ func (h *Handler) HandleExecute(w http.ResponseWriter, r *http.Request) {
 		RequestID:       reqID,
 		ActorType:       actorType,
 		ActorID:         actorID,
+		APIKeyID:        tenant.APIKeyID,
 		Role:            string(tenant.Role),
+		GrantedScopes:   tenant.GrantedScopes,
 	})
 
 	if resp.ExecutionID != "" {
@@ -170,6 +172,7 @@ func (h *Handler) HandleConfirmExecution(w http.ResponseWriter, r *http.Request)
 		ConfirmationToken: token,
 		ActorType:         "developer",
 		ActorID:           actorID,
+		APIKeyID:          tenant.APIKeyID,
 		Role:              string(tenant.Role),
 	})
 	if err != nil {
@@ -211,7 +214,9 @@ func (h *Handler) HandleTestCapability(w http.ResponseWriter, r *http.Request) {
 		Mode:          ModeTest,
 		ActorType:     "developer",
 		ActorID:       actorID,
+		APIKeyID:      tenant.APIKeyID,
 		Role:          string(tenant.Role),
+		GrantedScopes: tenant.GrantedScopes,
 	})
 	if err != nil {
 		h.writeExecutionError(w, reqID, resp, err)

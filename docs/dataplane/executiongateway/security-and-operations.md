@@ -1,11 +1,17 @@
 # Security, Policy, and Operations
 
-## Authorization and current scope boundary
+## Authorization and permissions
 
 Every gateway route is mounted behind tenant authentication and workspace
 rate-limiting middleware. The handler obtains workspace and developer identity
 from middleware context; clients cannot choose the workspace by supplying a
 request-body field.
+
+The agent-facing MCP endpoints use the same tenant middleware. MCP sessions
+are bound to a workspace, developer, and endpoint and are stored in process
+memory with a 30-minute expiry. Session IDs are not substitutes for bearer
+authentication. In a multi-instance deployment, session requests must reach
+the instance that created the session unless session storage is externalized.
 
 The policy engine then applies:
 
@@ -15,20 +21,20 @@ The policy engine then applies:
 | Test | Caller role is `owner` or `maintainer`; caller has all `required_permissions`. |
 
 Permission matching accepts an exact scope, `*`, or a prefix wildcard (for
-example, `records:*` matches `records:read`). In the configured PostgreSQL
-authorizer, developer workspace membership is required and application
-membership roles can be looked up. However, the gateway handler supplies the
-middleware's workspace role, and policy preserves that non-empty role for its
-mode check; test-mode eligibility therefore uses the supplied workspace role.
-Owner/maintainer roles get `*` when no scopes are resolved.
+example, `records:*` matches `records:read`). The configured PostgreSQL
+authorizer requires active developer workspace membership, checks the API
+key's `revoked_at`, and loads its current `scopes`. The authenticated scopes
+are used by MCP discovery and are reloaded by policy during execution; a
+caller-supplied scope list cannot expand the scopes stored for its API key.
+When an API key is present, its scope list is authoritative, including an
+explicitly empty list. The owner/maintainer wildcard fallback applies only to
+internal policy calls without API-key identity.
 
-**Current integration boundary:** the HTTP handlers populate the developer,
-workspace, and workspace-role fields for policy evaluation, but do not populate
-`APIKeyID` or `GrantedScopes`. Therefore, although the database migration and
-policy authorizer support API-key scope and revocation fields, gateway requests
-do not currently pass those fields into policy evaluation. Do not rely on
-per-key capability scopes or gateway policy checks of `api_keys.revoked_at`
-until that identity propagation is implemented and tested.
+The gateway handler supplies the authenticated workspace role for policy mode
+checks. While the authorizer can look up application-specific roles, a
+non-empty supplied workspace role takes precedence in the current request
+path. API keys default to `["*"]` in the database schema; a dedicated CLI/API
+workflow for changing per-key scopes is not part of this phase.
 
 ## Confirmation and pending work
 
@@ -117,6 +123,10 @@ The repository's regular verification commands are:
 go test -race ./...
 go build ./cmd/server ./cmd/zel
 ```
+
+The CLI can print MCP endpoint configuration or inspect the current authorized
+tool list with `zel mcp endpoint [--app <slug>]` and
+`zel mcp inspect-tools [--app <slug>] [--json]`.
 
 Database-backed tests need an isolated PostgreSQL database configured by
 `TEST_DATABASE_URL`. Without that variable, integration tests may skip; a

@@ -8,11 +8,15 @@ Client / zel CLI
       v
 Request ID -> Tenant authentication -> tenant rate limiter
       |
-      v
-Gateway HTTP handler
-      |
-      v
-Execution Engine
+      +---- /v1/execute ------------------------------+
+      |                                               |
+      +---- /v1/mcp -> authorized MCP tools/list/call -+
+                                                      |
+                                                      v
+                                            Gateway HTTP handler / engine
+                                                      |
+                                                      v
+                                            Execution Engine
   | resolve target (published snapshot for live; current rows for test)
   | validate input -> evaluate policy -> rate limit
   | persist execution -> resolve credential -> route
@@ -28,7 +32,15 @@ Execution Engine
 In production, `cmd/server/main.go` creates one shared `AuthInjector`, registers
 the REST and MCP protocol adapters on the gateway router, and constructs the
 engine with PostgreSQL-backed resolution, execution storage, Vault custody,
-policy, and audit recording.
+policy, and audit recording. The same engine is injected into the
+agent-facing `internal/mcpserver` handler so MCP tool calls retain the gateway
+execution controls.
+
+The MCP tool catalog reads the current immutable published application snapshot
+and applies the live capability `enabled` flag as a kill switch. It then
+filters capabilities by the caller's available scopes and exposes only the
+tool name, description, input schema, and safety annotations. Workspace-wide
+tool names include the application slug; app-scoped names do not.
 
 ## Request lifecycle
 
@@ -78,12 +90,11 @@ Policy then checks the actor and target:
   returns a one-time confirmation token instead of dispatching immediately.
 
 When the configured PostgreSQL policy authorizer resolves a developer, it
-checks workspace membership and can look up an application-specific role. The
-gateway handler supplies the middleware's workspace role, however, and policy
-keeps that non-empty role for mode checks. Owner/maintainer roles receive
-wildcard permission when no scopes were resolved. The current HTTP handlers do
-not provide API-key ID or granted-scope claims to this policy path; see
-[Security and policy](security-and-operations.md#authorization-and-current-scope-boundary).
+checks workspace membership, API-key revocation, and the key's current scopes.
+The gateway handler supplies the middleware's workspace role for mode checks.
+Authenticated API-key scopes are propagated to discovery and execution, and
+the policy authorizer reloads them for execution-time enforcement. See
+[Security and policy](security-and-operations.md#authorization-and-permissions).
 
 ### 4. Apply rate limits and persist the attempt
 

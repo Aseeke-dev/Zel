@@ -103,7 +103,9 @@ func (e *Engine) Evaluate(ctx context.Context, actor ActorContext, target Target
 		if role == "" {
 			role = strings.ToLower(strings.TrimSpace(dbRole))
 		}
-		if scopes == nil {
+		if actor.APIKeyID != "" {
+			scopes = dbScopes
+		} else if scopes == nil {
 			scopes = dbScopes
 		}
 	}
@@ -221,7 +223,7 @@ func (p *pgActorAuthorizer) ResolveActorAuth(ctx context.Context, actor ActorCon
 				role = appRole
 			}
 		}
-		if len(scopes) == 0 && (role == "owner" || role == "maintainer") {
+		if actor.APIKeyID == "" && len(scopes) == 0 && (role == "owner" || role == "maintainer") {
 			scopes = []string{"*"}
 		}
 	}

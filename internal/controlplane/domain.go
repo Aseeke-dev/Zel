@@ -67,12 +67,14 @@ type WorkspaceMember struct {
 }
 
 type APIKey struct {
-	ID          string    `json:"id"`
-	WorkspaceID string    `json:"workspace_id"`
-	DeveloperID string    `json:"developer_id"`
-	KeyHash     string    `json:"-"`
-	Prefix      string    `json:"prefix"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID          string     `json:"id"`
+	WorkspaceID string     `json:"workspace_id"`
+	DeveloperID string     `json:"developer_id"`
+	KeyHash     string     `json:"-"`
+	Prefix      string     `json:"prefix"`
+	Scopes      []string   `json:"-"`
+	RevokedAt   *time.Time `json:"-"`
+	CreatedAt   time.Time  `json:"created_at"`
 }
 
 // --- Applications & Interoperability Lifecycle ---

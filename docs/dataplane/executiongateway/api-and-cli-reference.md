@@ -1,5 +1,8 @@
 # HTTP API and CLI Reference
 
+For JSON-RPC agent-facing MCP requests, see
+[Agent-Facing MCP](agent-mcp.md).
+
 All routes in this document require tenant authentication:
 
 ```http
