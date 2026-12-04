@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -13,6 +14,50 @@ import (
 	"golang.org/x/time/rate"
 )
 
+type requestIDContextKey struct{}
+
+// TenantContext compatibility types mirror the tenant fields used by gateway tests
+// and external middleware callers.
+type WorkspaceInfo struct {
+	ID string
+}
+
+type DeveloperInfo struct {
+	ID string
+}
+
+type TenantContext struct {
+	Workspace WorkspaceInfo
+	Developer DeveloperInfo
+}
+
+func WithTenant(ctx context.Context, tc TenantContext) context.Context {
+	return controlplane.WithTenant(ctx, controlplane.TenantContext{
+		WorkspaceID: tc.Workspace.ID,
+		DeveloperID: tc.Developer.ID,
+		Workspace:   controlplane.Workspace{ID: tc.Workspace.ID},
+		Developer:   controlplane.Developer{ID: tc.Developer.ID},
+	})
+}
+
+func TenantFromContext(ctx context.Context) (TenantContext, bool) {
+	tc, ok := controlplane.TenantFromContext(ctx)
+	if !ok {
+		return TenantContext{}, false
+	}
+	return TenantContext{
+		Workspace: WorkspaceInfo{ID: tc.Workspace.ID},
+		Developer: DeveloperInfo{ID: tc.Developer.ID},
+	}, true
+}
+
+func RequestIDFromContext(ctx context.Context) string {
+	if reqID, ok := ctx.Value(requestIDContextKey{}).(string); ok {
+		return reqID
+	}
+	return ""
+}
+
 func RequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
@@ -23,7 +68,8 @@ func RequestID(next http.Handler) http.Handler {
 		}
 		r.Header.Set("X-Request-ID", reqID)
 		w.Header().Set("X-Request-ID", reqID)
-		next.ServeHTTP(w, r)
+		ctx := context.WithValue(r.Context(), requestIDContextKey{}, reqID)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

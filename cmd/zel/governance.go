@@ -73,6 +73,8 @@ type capabilityDetailDTO struct {
 	RequiredPermissions  []string       `json:"required_permissions"`
 	RiskLevel            string         `json:"risk_level"`
 	ConfirmationRequired bool           `json:"confirmation_required"`
+	TimeoutMs            int            `json:"timeout_ms"`
+	RateLimitRPM         *int           `json:"rate_limit_rpm,omitempty"`
 	Enabled              bool           `json:"enabled"`
 	Status               string         `json:"status"`
 	CreatedAt            time.Time      `json:"created_at"`
@@ -150,6 +152,8 @@ func runCapUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	enable := fs.Bool("enable", false, "Approve and enable this capability")
 	disable := fs.Bool("disable", false, "Disable this capability")
 	asJSON := fs.Bool("json", false, "Output raw JSON")
+	timeoutMs := fs.Int("timeout-ms", 0, "Per-capability upstream timeout in milliseconds (100-60000)")
+	rateLimitRPM := fs.Int("rate-limit-rpm", 0, "Per-capability rate limit in requests per minute")
 
 	var confirmFlag optionalBoolFlag
 	fs.Var(&confirmFlag, "confirm", "Require explicit human/caller confirmation (true/false)")
@@ -159,7 +163,7 @@ func runCapUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return err
 	}
 	if capID == "" {
-		return errors.New("usage: zel cap update <cap_id> [--enable|--disable] [--risk low|medium|high] [--confirm=true|false] [--name ...] [--description ...] [--permissions ...] [--schema-file path.json]")
+		return errors.New("usage: zel cap update <cap_id> [--enable|--disable] [--risk low|medium|high] [--confirm=true|false] [--name ...] [--description ...] [--permissions ...] [--timeout-ms <100-60000>] [--rate-limit-rpm <rpm>] [--schema-file path.json]")
 	}
 	if *enable && *disable {
 		return errors.New("--enable and --disable cannot be used together")
@@ -182,6 +186,12 @@ func runCapUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		payload["enabled"] = true
 	} else if *disable {
 		payload["enabled"] = false
+	}
+	if *timeoutMs > 0 {
+		payload["timeout_ms"] = *timeoutMs
+	}
+	if *rateLimitRPM > 0 {
+		payload["rate_limit_rpm"] = *rateLimitRPM
 	}
 
 	// Detect whether --permissions was explicitly passed (allows clearing permissions with --permissions "")

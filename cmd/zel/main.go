@@ -55,6 +55,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runCap(ctx, args[1:], stdout, stderr)
 	case "registry":
 		return runRegistry(ctx, args[1:], stdout, stderr)
+	case "exec":
+		return runExecCmd(args[1:])
+	case "executions":
+		return runExecutionsCmd(args[1:])
 	default:
 		printRootUsage(stderr)
 		return fmt.Errorf("unknown command %q", args[0])
@@ -76,6 +80,8 @@ Core Commands:
   import            Import OpenAPI 3.x specs or discover MCP servers (openapi, mcp)
   cap               Inspect, review, and govern capabilities (list, inspect, update)
   registry          Query the tenant-scoped discovery registry (list, apps)
+  exec              Execute a capability
+  executions        List or inspect execution history
   version           Print CLI version`)
 }
 

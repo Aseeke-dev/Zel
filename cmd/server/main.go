@@ -13,6 +13,7 @@ import (
 
 	"zel/internal/controlplane"
 	"zel/internal/database"
+	"zel/internal/gateway"
 	"zel/internal/middleware"
 	"zel/internal/netguard"
 	"zel/internal/registry"
@@ -89,6 +90,12 @@ func main() {
 	registrySvc := registry.NewService(pool)
 	registryHandler := registry.NewHandler(registrySvc)
 	registryHandler.RegisterRoutes(mux, protect)
+
+	gwLimiter := gateway.NewExecutionLimiter(gateway.DefaultWorkspaceExecutionRPM)
+	gwRouter := gateway.NewRouter()
+	gwEngine := gateway.NewEngine(pool, gwLimiter, gwRouter)
+	gwHandler := gateway.NewHandler(gwEngine)
+	gwHandler.RegisterRoutes(mux, protect)
 
 	srv := &http.Server{
 		Addr:              ":" + port,
