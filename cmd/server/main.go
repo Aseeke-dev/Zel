@@ -18,6 +18,7 @@ import (
 	"zel/internal/gateway"
 	"zel/internal/middleware"
 	"zel/internal/netguard"
+	"zel/internal/policy"
 	"zel/internal/registry"
 	"zel/internal/vault"
 )
@@ -98,7 +99,14 @@ func main() {
 	authInjector := gateway.NewAuthInjector()
 	gwRouter.RegisterProtocolAdapter(gateway.ProtocolREST, restadapter.NewAdapter(authInjector))
 	gwRouter.RegisterProtocolAdapter(gateway.ProtocolMCP, mcpadapter.NewExecutor(authInjector))
-	gwEngine := gateway.NewEngine(pool, gwLimiter, gwRouter, vaultSvc)
+	gwEngine := gateway.NewEngineFull(
+		pool,
+		gwLimiter,
+		gwRouter,
+		vaultSvc,
+		policy.NewEngine(pool),
+		gateway.NewPGAuditRecorder(pool),
+	)
 	gwHandler := gateway.NewHandler(gwEngine)
 	gwHandler.RegisterRoutes(mux, protect)
 

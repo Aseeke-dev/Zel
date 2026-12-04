@@ -28,14 +28,16 @@ const (
 )
 
 var (
-	ErrNotFound           = errors.New("gateway: resource not found")
-	ErrForbidden          = errors.New("gateway: forbidden")
-	ErrNotPublished       = errors.New("gateway: application is not published")
-	ErrCapabilityDisabled = errors.New("gateway: capability is disabled")
-	ErrConnectionMissing  = errors.New("gateway: upstream connection is not configured")
-	ErrCredentialRevoked  = errors.New("gateway: upstream credential has been revoked")
-	ErrInvalidInput       = errors.New("gateway: invalid input")
-	ErrRateLimited        = errors.New("gateway: rate limit exceeded")
+	ErrNotFound            = errors.New("gateway: resource not found")
+	ErrForbidden           = errors.New("gateway: forbidden")
+	ErrNotPublished        = errors.New("gateway: application is not published")
+	ErrCapabilityDisabled  = errors.New("gateway: capability is disabled")
+	ErrConnectionMissing   = errors.New("gateway: upstream connection is not configured")
+	ErrCredentialRevoked   = errors.New("gateway: upstream credential has been revoked")
+	ErrInvalidInput        = errors.New("gateway: invalid input")
+	ErrRateLimited         = errors.New("gateway: rate limit exceeded")
+	ErrInsufficientScope   = errors.New("gateway: insufficient scope")
+	ErrInvalidConfirmation = errors.New("gateway: invalid confirmation")
 )
 
 // NewExecutionID generates a prefixed correlation identifier (exec_<24 hex chars>).
@@ -99,6 +101,8 @@ type ExecutionRecord struct {
 	Mode                  ExecutionMode   `json:"mode"`
 	Status                ExecutionStatus `json:"status"`
 	ConfirmationTokenHash *string         `json:"-"`
+	Arguments             map[string]any  `json:"arguments,omitempty"`
+	ConfirmationExpiresAt *time.Time      `json:"confirmation_expires_at,omitempty"`
 	UpstreamStatusCode    *int            `json:"upstream_status_code,omitempty"`
 	LatencyMs             int64           `json:"latency_ms"`
 	ErrorCode             *string         `json:"error_code,omitempty"`

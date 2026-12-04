@@ -35,6 +35,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux, protect ...func(http.Handle
 		return handler
 	}
 	mux.Handle("POST /v1/execute", wrap(http.HandlerFunc(h.HandleExecute)))
+	mux.Handle("POST /v1/executions/{exec_id}/confirm", wrap(http.HandlerFunc(h.HandleConfirmExecution)))
+	mux.Handle("POST /v1/applications/{id}/capabilities/{cap_id}/test", wrap(http.HandlerFunc(h.HandleTestCapability)))
 	mux.Handle("GET /v1/executions", wrap(http.HandlerFunc(h.HandleListExecutions)))
 	mux.Handle("GET /v1/executions/{exec_id}", wrap(http.HandlerFunc(h.HandleGetExecution)))
 }
@@ -120,6 +122,7 @@ func (h *Handler) HandleExecute(w http.ResponseWriter, r *http.Request) {
 		RequestID:       reqID,
 		ActorType:       actorType,
 		ActorID:         actorID,
+		Role:            string(tenant.Role),
 	})
 
 	if resp.ExecutionID != "" {
@@ -131,6 +134,92 @@ func (h *Handler) HandleExecute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) HandleConfirmExecution(w http.ResponseWriter, r *http.Request) {
+	reqID := r.Header.Get("X-Request-ID")
+	tenant, ok := controlplane.TenantFromContext(r.Context())
+	if !ok || tenant.Workspace.ID == "" {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized", "missing tenant authentication context", reqID)
+		return
+	}
+	execID := strings.TrimSpace(r.PathValue("exec_id"))
+	token := strings.TrimSpace(r.Header.Get("X-Confirmation-Token"))
+	if token == "" {
+		var body struct {
+			ConfirmationToken string `json:"confirmation_token"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && token == "" {
+			writeJSONError(w, http.StatusBadRequest, "invalid_input", "confirmation_token is required", reqID)
+			return
+		}
+		token = strings.TrimSpace(body.ConfirmationToken)
+	}
+	if execID == "" || token == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_input", "exec_id and confirmation_token are required", reqID)
+		return
+	}
+	actorID := tenant.Developer.ID
+	if actorID == "" {
+		actorID = tenant.Workspace.ID
+	}
+	resp, err := h.engine.ConfirmExecution(r.Context(), ConfirmRequest{
+		WorkspaceID:       tenant.Workspace.ID,
+		ExecutionID:       execID,
+		ConfirmationToken: token,
+		ActorType:         "developer",
+		ActorID:           actorID,
+		Role:              string(tenant.Role),
+	})
+	if err != nil {
+		h.writeExecutionError(w, reqID, resp, err)
+		return
+	}
+	w.Header().Set("X-Zel-Execution-Id", resp.ExecutionID)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) HandleTestCapability(w http.ResponseWriter, r *http.Request) {
+	reqID := r.Header.Get("X-Request-ID")
+	tenant, ok := controlplane.TenantFromContext(r.Context())
+	if !ok || tenant.Workspace.ID == "" {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized", "missing tenant authentication context", reqID)
+		return
+	}
+	appID := strings.TrimSpace(r.PathValue("id"))
+	capID := strings.TrimSpace(r.PathValue("cap_id"))
+	if appID == "" || capID == "" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_input", "application id and capability id are required", reqID)
+		return
+	}
+	var payload executeHTTPRequest
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_input", "invalid JSON request body", reqID)
+		return
+	}
+	actorID := tenant.Developer.ID
+	if actorID == "" {
+		actorID = tenant.Workspace.ID
+	}
+	resp, err := h.engine.Execute(r.Context(), ExecuteRequest{
+		WorkspaceID:   tenant.Workspace.ID,
+		ApplicationID: appID,
+		CapabilityID:  capID,
+		Arguments:     payload.Arguments,
+		RequestID:     reqID,
+		Mode:          ModeTest,
+		ActorType:     "developer",
+		ActorID:       actorID,
+		Role:          string(tenant.Role),
+	})
+	if err != nil {
+		h.writeExecutionError(w, reqID, resp, err)
+		return
+	}
+	if resp.ExecutionID != "" {
+		w.Header().Set("X-Zel-Execution-Id", resp.ExecutionID)
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -210,6 +299,25 @@ func (h *Handler) HandleGetExecution(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) writeExecutionError(w http.ResponseWriter, reqID string, resp ExecuteResponse, err error) {
+	var confirmationErr *ConfirmationRequiredError
+	if errors.As(err, &confirmationErr) {
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status":             "pending_confirmation",
+			"execution_id":       confirmationErr.ExecutionID,
+			"confirmation_token": confirmationErr.ConfirmationToken,
+			"expires_at":         confirmationErr.ExpiresAt,
+			"message":            confirmationErr.Message,
+		})
+		return
+	}
+	if errors.Is(err, ErrInvalidConfirmation) {
+		writeJSONError(w, http.StatusConflict, "invalid_confirmation", "invalid, expired, or already-used confirmation token", reqID)
+		return
+	}
+	if errors.Is(err, ErrInsufficientScope) || errors.Is(err, ErrForbidden) {
+		writeJSONError(w, http.StatusForbidden, "forbidden", err.Error(), reqID)
+		return
+	}
 	var inputValErr *InputValidationError
 	if errors.As(err, &inputValErr) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{

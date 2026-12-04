@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -35,24 +36,34 @@ func (s *ExecutionStore) Create(ctx context.Context, rec ExecutionRecord) error 
 	if rec.Mode == "" {
 		rec.Mode = ModeLive
 	}
+	if rec.Arguments == nil {
+		rec.Arguments = map[string]any{}
+	}
+	argsJSON, err := json.Marshal(rec.Arguments)
+	if err != nil {
+		return fmt.Errorf("marshal execution arguments: %w", err)
+	}
+	if len(argsJSON) == 0 {
+		argsJSON = []byte(`{}`)
+	}
 
-	_, err := s.pool.Exec(ctx, `
+	_, err = s.pool.Exec(ctx, `
 		INSERT INTO executions (
 			id, workspace_id, application_id, version_id, capability_id,
 			request_id, actor_type, actor_id, principal_id, mode, status,
 			confirmation_token_hash, upstream_status_code, latency_ms,
-			error_code, error_message, created_at, completed_at
+			error_code, error_message, arguments, confirmation_expires_at, created_at, completed_at
 		) VALUES (
 			$1, $2, $3, $4, $5,
 			$6, $7, $8, $9, $10, $11,
 			$12, $13, $14,
-			$15, $16, $17, $18
+			$15, $16, $17, $18, $19, $20
 		)
 	`,
 		rec.ID, rec.WorkspaceID, rec.ApplicationID, rec.VersionID, rec.CapabilityID,
 		rec.RequestID, rec.ActorType, rec.ActorID, rec.PrincipalID, string(rec.Mode), string(rec.Status),
 		rec.ConfirmationTokenHash, rec.UpstreamStatusCode, rec.LatencyMs,
-		rec.ErrorCode, rec.ErrorMessage, rec.CreatedAt, rec.CompletedAt,
+		rec.ErrorCode, rec.ErrorMessage, argsJSON, rec.ConfirmationExpiresAt, rec.CreatedAt, rec.CompletedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("insert execution %s: %w", rec.ID, err)
@@ -94,20 +105,22 @@ func (s *ExecutionStore) Complete(
 func (s *ExecutionStore) GetByID(ctx context.Context, workspaceID, execID string) (ExecutionRecord, error) {
 	var rec ExecutionRecord
 	var modeStr, statusStr string
+	var argsRaw []byte
+	var confirmationExpiresAt *time.Time
 
 	err := s.pool.QueryRow(ctx, `
 		SELECT
 			id, workspace_id, application_id, version_id, capability_id,
 			request_id, actor_type, actor_id, principal_id, mode, status,
 			confirmation_token_hash, upstream_status_code, latency_ms,
-			error_code, error_message, created_at, completed_at
+			error_code, error_message, arguments, confirmation_expires_at, created_at, completed_at
 		FROM executions
 		WHERE workspace_id = $1 AND id = $2
 	`, workspaceID, execID).Scan(
 		&rec.ID, &rec.WorkspaceID, &rec.ApplicationID, &rec.VersionID, &rec.CapabilityID,
 		&rec.RequestID, &rec.ActorType, &rec.ActorID, &rec.PrincipalID, &modeStr, &statusStr,
 		&rec.ConfirmationTokenHash, &rec.UpstreamStatusCode, &rec.LatencyMs,
-		&rec.ErrorCode, &rec.ErrorMessage, &rec.CreatedAt, &rec.CompletedAt,
+		&rec.ErrorCode, &rec.ErrorMessage, &argsRaw, &confirmationExpiresAt, &rec.CreatedAt, &rec.CompletedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -117,6 +130,10 @@ func (s *ExecutionStore) GetByID(ctx context.Context, workspaceID, execID string
 	}
 	rec.Mode = ExecutionMode(modeStr)
 	rec.Status = ExecutionStatus(statusStr)
+	rec.ConfirmationExpiresAt = confirmationExpiresAt
+	if len(argsRaw) > 0 {
+		_ = json.Unmarshal(argsRaw, &rec.Arguments)
+	}
 	return rec, nil
 }
 
@@ -160,7 +177,7 @@ func (s *ExecutionStore) List(ctx context.Context, workspaceID string, f ListExe
 			id, workspace_id, application_id, version_id, capability_id,
 			request_id, actor_type, actor_id, principal_id, mode, status,
 			confirmation_token_hash, upstream_status_code, latency_ms,
-			error_code, error_message, created_at, completed_at
+			error_code, error_message, arguments, confirmation_expires_at, created_at, completed_at
 		FROM executions
 		WHERE %s
 		ORDER BY created_at DESC
@@ -178,20 +195,62 @@ func (s *ExecutionStore) List(ctx context.Context, workspaceID string, f ListExe
 	for rows.Next() {
 		var rec ExecutionRecord
 		var modeStr, statusStr string
+		var argsRaw []byte
+		var confirmationExpiresAt *time.Time
 		if err := rows.Scan(
 			&rec.ID, &rec.WorkspaceID, &rec.ApplicationID, &rec.VersionID, &rec.CapabilityID,
 			&rec.RequestID, &rec.ActorType, &rec.ActorID, &rec.PrincipalID, &modeStr, &statusStr,
 			&rec.ConfirmationTokenHash, &rec.UpstreamStatusCode, &rec.LatencyMs,
-			&rec.ErrorCode, &rec.ErrorMessage, &rec.CreatedAt, &rec.CompletedAt,
+			&rec.ErrorCode, &rec.ErrorMessage, &argsRaw, &confirmationExpiresAt, &rec.CreatedAt, &rec.CompletedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan execution row: %w", err)
 		}
 		rec.Mode = ExecutionMode(modeStr)
 		rec.Status = ExecutionStatus(statusStr)
+		rec.ConfirmationExpiresAt = confirmationExpiresAt
+		if len(argsRaw) > 0 {
+			_ = json.Unmarshal(argsRaw, &rec.Arguments)
+		}
 		out = append(out, rec)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate execution rows: %w", err)
 	}
 	return out, nil
+}
+
+// ConsumeConfirmation atomically claims a pending confirmation once.
+func (s *ExecutionStore) ConsumeConfirmation(ctx context.Context, workspaceID, execID, tokenHash string) (ExecutionRecord, error) {
+	var rec ExecutionRecord
+	var modeStr, statusStr string
+	var argsRaw []byte
+
+	err := s.pool.QueryRow(ctx, `
+		UPDATE executions
+		SET status='failed', error_code='in_flight', confirmation_token_hash=NULL
+		WHERE workspace_id=$1 AND id=$2 AND status='pending_confirmation'
+		  AND confirmation_token_hash=$3
+		  AND (confirmation_expires_at IS NULL OR confirmation_expires_at > NOW())
+		RETURNING id, workspace_id, application_id, version_id, capability_id,
+			request_id, actor_type, actor_id, principal_id, mode, status,
+			arguments, upstream_status_code, latency_ms,
+			error_code, error_message, created_at, completed_at
+	`, workspaceID, execID, tokenHash).Scan(
+		&rec.ID, &rec.WorkspaceID, &rec.ApplicationID, &rec.VersionID, &rec.CapabilityID,
+		&rec.RequestID, &rec.ActorType, &rec.ActorID, &rec.PrincipalID, &modeStr, &statusStr,
+		&argsRaw, &rec.UpstreamStatusCode, &rec.LatencyMs,
+		&rec.ErrorCode, &rec.ErrorMessage, &rec.CreatedAt, &rec.CompletedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ExecutionRecord{}, ErrInvalidConfirmation
+		}
+		return ExecutionRecord{}, fmt.Errorf("consume confirmation for %s: %w", execID, err)
+	}
+	if len(argsRaw) > 0 {
+		_ = json.Unmarshal(argsRaw, &rec.Arguments)
+	}
+	rec.Mode = ExecutionMode(modeStr)
+	rec.Status = ExecutionStatus(statusStr)
+	return rec, nil
 }

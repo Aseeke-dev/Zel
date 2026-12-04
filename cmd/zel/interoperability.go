@@ -561,7 +561,7 @@ func runImportOpenAPI(ctx context.Context, args []string, stdout, stderr io.Writ
 
 func runCap(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: zel cap <list|inspect|update> [flags]")
+		return errors.New("usage: zel cap <list|inspect|update|test> [flags]")
 	}
 	switch args[0] {
 	case "list":
@@ -570,6 +570,8 @@ func runCap(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		return runCapInspect(ctx, args[1:], stdout, stderr)
 	case "update":
 		return runCapUpdate(ctx, args[1:], stdout, stderr)
+	case "test":
+		return runCapTestCmd(args[1:])
 	default:
 		return fmt.Errorf("unknown cap subcommand %q (expected: list, inspect, update)", args[0])
 	}
