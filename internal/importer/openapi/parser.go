@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"zel/internal/capability"
+	"zel/internal/policy"
 
 	"gopkg.in/yaml.v3"
 )
@@ -218,6 +219,7 @@ func ParseDocument(raw []byte, opts ParseOptions) (ParseResult, error) {
 				return ParseResult{}, fmt.Errorf("%w: normalize %s %s: %v", ErrInvalidSpec, strings.ToUpper(method), rawPath, err)
 			}
 
+			policy.ApplyRiskGuardrails(&normalized)
 			result.Capabilities = append(result.Capabilities, normalized)
 		}
 	}

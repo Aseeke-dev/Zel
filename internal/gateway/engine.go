@@ -300,6 +300,7 @@ func (e *Engine) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 
 	now := time.Now().UTC()
 
+	var evalEffectiveRPM *int
 	if e.policyEngine != nil {
 		eval, policyErr := e.policyEngine.Evaluate(ctx, policy.ActorContext{
 			WorkspaceID:           target.WorkspaceID,
@@ -320,6 +321,7 @@ func (e *Engine) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 			Mode:            string(mode),
 			Capability:      target.Capability,
 		})
+		evalEffectiveRPM = eval.EffectiveRateLimitRPM
 		appID, capID := target.ApplicationID, target.Capability.ID
 		baseAudit := AuditEvent{
 			WorkspaceID:   target.WorkspaceID,
@@ -411,7 +413,7 @@ func (e *Engine) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 	}
 
 	// Enforce two-tier workspace + per-capability token-bucket rate limits before network I/O.
-	if allowed, retryAfter := e.limiter.Allow(target.WorkspaceID, target.Capability.ID, target.Capability.RateLimitRPM); !allowed {
+	if allowed, retryAfter := e.limiter.AllowWithLimit(target.WorkspaceID, target.Capability.ID, evalEffectiveRPM, target.Capability.RateLimitRPM); !allowed {
 		errCode := "rate_limit_exceeded"
 		errMsg := fmt.Sprintf("rate limit exceeded; retry after %s", retryAfter.Round(time.Millisecond))
 		completedAt := time.Now().UTC()

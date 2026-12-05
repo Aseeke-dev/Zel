@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"zel/internal/capability"
+	"zel/internal/policy"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -135,8 +136,27 @@ func (s *Service) UpdateCapability(ctx context.Context, workspaceID, developerID
 		switch *in.RiskLevel {
 		case capability.RiskLow, capability.RiskMedium, capability.RiskHigh:
 		default:
-			return capability.CanonicalCapability{}, fmt.Errorf("%w: risk_level must be 'low', 'medium', or 'high'", ErrInvalidInput)
+			return capability.CanonicalCapability{}, fmt.Errorf("%w: risk_level must be 'low', 'medium', 'high', or 'critical'", ErrInvalidInput)
 		}
+	}
+
+	current, err := s.GetCapability(ctx, workspaceID, developerID, capID)
+	if err != nil {
+		return capability.CanonicalCapability{}, err
+	}
+	var callerRole string
+	if err := pg.pool.QueryRow(ctx,
+		`SELECT role FROM workspace_members WHERE workspace_id=$1 AND developer_id=$2`,
+		workspaceID, developerID,
+	).Scan(&callerRole); err != nil {
+		return capability.CanonicalCapability{}, err
+	}
+	riskLevel := string(current.RiskLevel)
+	if in.RiskLevel != nil {
+		riskLevel = string(*in.RiskLevel)
+	}
+	if err := policy.ValidateRiskGuardrailChange(callerRole, riskLevel, in.Enabled, in.ConfirmationRequired); err != nil {
+		return capability.CanonicalCapability{}, fmt.Errorf("%w: %v", ErrForbidden, err)
 	}
 
 	if in.InputSchema != nil {

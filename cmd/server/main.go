@@ -90,6 +90,7 @@ func main() {
 
 	handler := controlplane.NewHandler(svc, rateLimiter)
 	handler.RegisterRoutes(mux, protect)
+	handler.RegisterPolicyRoutes(mux, protect)
 
 	registrySvc := registry.NewService(pool)
 	registryHandler := registry.NewHandler(registrySvc)
@@ -111,6 +112,14 @@ func main() {
 	gwHandler := gateway.NewHandler(gwEngine)
 	mcpHandler := mcpserver.NewHandler(pool, gwEngine)
 	handler.SetOnAgentRevoked(mcpHandler.InvalidateActorSessions)
+	handler.SetOnCredentialRevoked(func(workspaceID, credentialID string) {
+		vaultSvc.InvalidateCredential(workspaceID, credentialID)
+		authInjector.InvalidateOAuthToken(workspaceID, credentialID)
+	})
+	handler.SetOnApplicationRevoked(func(workspaceID, applicationID string) {
+		vaultSvc.InvalidateApplication(workspaceID, applicationID)
+		mcpHandler.InvalidateWorkspaceSessions(workspaceID)
+	})
 	handler.RegisterAgentRoutes(mux, protect)
 
 	agentAuth := middleware.NewPGAgentAuthenticator(pool)

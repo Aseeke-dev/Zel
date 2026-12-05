@@ -120,6 +120,9 @@ func (h *Handler) handleRotateCredential(w http.ResponseWriter, r *http.Request)
 		writeInteroperabilityError(w, r, err)
 		return
 	}
+	if h.onCredentialRevoked != nil {
+		h.onCredentialRevoked(tc.Workspace.ID, r.PathValue("cred_id"))
+	}
 	writeJSON(w, http.StatusOK, summary)
 }
 
@@ -133,6 +136,9 @@ func (h *Handler) handleRevokeCredential(w http.ResponseWriter, r *http.Request)
 	if err := h.svc.RevokeApplicationCredential(r.Context(), tc.Workspace.ID, tc.Developer.ID, r.PathValue("id"), r.PathValue("cred_id")); err != nil {
 		writeInteroperabilityError(w, r, err)
 		return
+	}
+	if h.onCredentialRevoked != nil {
+		h.onCredentialRevoked(tc.Workspace.ID, r.PathValue("cred_id"))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

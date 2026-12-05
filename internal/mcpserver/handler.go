@@ -70,6 +70,12 @@ func (h *Handler) InvalidateActorSessions(workspaceID, actorID string) {
 	}
 }
 
+func (h *Handler) InvalidateWorkspaceSessions(workspaceID string) {
+	if h != nil && h.sessions != nil {
+		h.sessions.InvalidateWorkspaceSessions(workspaceID)
+	}
+}
+
 func (h *Handler) HandleWorkspaceMCP(w http.ResponseWriter, r *http.Request) {
 	h.serveMCP(w, r, "")
 }

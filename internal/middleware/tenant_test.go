@@ -1,5 +1,3 @@
-//go:build ignore
-
 package middleware
 
 import (
@@ -13,11 +11,62 @@ import (
 	"zel/internal/controlplane"
 )
 
+type tenantTestStore struct {
+	controlplane.Repository
+	tenantControlplaneDeveloper controlplane.Developer
+	tenantControlplaneWorkspace controlplane.Workspace
+	tenantControlplaneMember    controlplane.WorkspaceMember
+	tenantControlplaneAPIKey    controlplane.APIKey
+}
+
+func (s *tenantTestStore) OnboardDeveloper(_ context.Context, dev controlplane.Developer, ws controlplane.Workspace, member controlplane.WorkspaceMember, key controlplane.APIKey) error {
+	s.tenantControlplaneDeveloper = dev
+	s.tenantControlplaneWorkspace = ws
+	s.tenantControlplaneMember = member
+	s.tenantControlplaneAPIKey = key
+	return nil
+}
+
+func (s *tenantTestStore) GetAPIKeyByHash(_ context.Context, hash string) (controlplane.APIKey, error) {
+	if s.tenantControlplaneAPIKey.KeyHash != hash {
+		return controlplane.APIKey{}, controlplane.ErrNotFound
+	}
+	return s.tenantControlplaneAPIKey, nil
+}
+
+func (s *tenantTestStore) GetDeveloperByID(_ context.Context, id string) (controlplane.Developer, error) {
+	if s.tenantControlplaneDeveloper.ID != id {
+		return controlplane.Developer{}, controlplane.ErrNotFound
+	}
+	return s.tenantControlplaneDeveloper, nil
+}
+
+func (s *tenantTestStore) GetWorkspaceByID(_ context.Context, id string) (controlplane.Workspace, error) {
+	if s.tenantControlplaneWorkspace.ID != id {
+		return controlplane.Workspace{}, controlplane.ErrNotFound
+	}
+	return s.tenantControlplaneWorkspace, nil
+}
+
+func (s *tenantTestStore) GetWorkspaceBySlug(_ context.Context, slug string) (controlplane.Workspace, error) {
+	if s.tenantControlplaneWorkspace.Slug != slug {
+		return controlplane.Workspace{}, controlplane.ErrNotFound
+	}
+	return s.tenantControlplaneWorkspace, nil
+}
+
+func (s *tenantTestStore) GetWorkspaceMembership(_ context.Context, workspaceID, developerID string) (controlplane.WorkspaceMember, error) {
+	if s.tenantControlplaneMember.WorkspaceID != workspaceID || s.tenantControlplaneMember.DeveloperID != developerID {
+		return controlplane.WorkspaceMember{}, controlplane.ErrNotFound
+	}
+	return s.tenantControlplaneMember, nil
+}
+
 func registerTestTenant(t *testing.T) (*controlplane.Service, string, string) {
 	t.Helper()
-	store := controlplane.NewMemoryStore()
+	store := &tenantTestStore{}
 	svc := controlplane.NewService(store)
-	out, err := svc.RegisterDeveloper(context.Background(), controlplane.RegisterDeveloperInput{
+	out, err := svc.OnboardDeveloper(context.Background(), controlplane.OnboardInput{
 		Email:         "middleware-test@zel.dev",
 		Name:          "Middleware Test",
 		WorkspaceSlug: "middleware-test",
@@ -198,8 +247,8 @@ func TestTenantAuth(t *testing.T) {
 		req.Header.Set("X-Workspace-ID", "ws_unknown")
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
-		if rr.Code != http.StatusNotFound {
-			t.Fatalf("status = %d, want 404", rr.Code)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rr.Code)
 		}
 	})
 
@@ -243,7 +292,7 @@ func TestTenantRateLimiter(t *testing.T) {
 
 	t.Run("allows tenant burst then returns retry header", func(t *testing.T) {
 		trl := NewTenantRateLimiter()
-		tc := controlplane.TenantContex{
+		tc := controlplane.TenantContext{
 			WorkspaceID: "ws_limit_test",
 			Quotas: controlplane.TenantQuotas{
 				RequestsPerSec: 0,
@@ -276,7 +325,7 @@ func TestTenantRateLimiter(t *testing.T) {
 
 	t.Run("eviction resets tenant limiter", func(t *testing.T) {
 		trl := NewTenantRateLimiter()
-		tc := controlplane.TenantContex{
+		tc := controlplane.TenantContext{
 			WorkspaceID: "ws_evict_test",
 			Quotas: controlplane.TenantQuotas{
 				RequestsPerSec: 0,
@@ -313,11 +362,11 @@ func TestTenantRateLimiter(t *testing.T) {
 
 	t.Run("tenants have independent buckets", func(t *testing.T) {
 		trl := NewTenantRateLimiter()
-		tenantA := controlplane.TenantContex{
+		tenantA := controlplane.TenantContext{
 			WorkspaceID: "ws_a",
 			Quotas:      controlplane.TenantQuotas{RequestsPerSec: 0, BurstSize: 1},
 		}
-		tenantB := controlplane.TenantContex{
+		tenantB := controlplane.TenantContext{
 			WorkspaceID: "ws_b",
 			Quotas:      controlplane.TenantQuotas{RequestsPerSec: 0, BurstSize: 1},
 		}
@@ -325,7 +374,7 @@ func TestTenantRateLimiter(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		}))
 
-		makeRequest := func(tc controlplane.TenantContex) int {
+		makeRequest := func(tc controlplane.TenantContext) int {
 			req := httptest.NewRequest(http.MethodGet, "/test", nil)
 			req = req.WithContext(controlplane.WithTenant(req.Context(), tc))
 			rr := httptest.NewRecorder()

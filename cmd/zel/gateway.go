@@ -107,7 +107,7 @@ func runExecCmd(args []string) error {
 			return fmt.Errorf("--exec-id and --confirm-token must be provided together")
 		}
 		path = "/v1/executions/" + url.PathEscape(strings.TrimSpace(*execID)) + "/confirm"
-		requestBody = bytes.NewReader([]byte(fmt.Sprintf(`{"confirmation_token":%q}`, strings.TrimSpace(*confirmToken))))
+		requestBody = bytes.NewReader(fmt.Appendf(nil, `{"confirmation_token":%q}`, strings.TrimSpace(*confirmToken)))
 	}
 	rawResp, err := doAPIRequest(cfg, "POST", path, requestBody, "application/json")
 	if err != nil {
@@ -262,7 +262,7 @@ func runExecutionsConfirmCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	rawReq := []byte(fmt.Sprintf(`{"confirmation_token":%q}`, strings.TrimSpace(*token)))
+	rawReq := fmt.Appendf(nil, `{"confirmation_token":%q}`, strings.TrimSpace(*token))
 	rawResp, err := doAPIRequest(cfg, "POST", "/v1/executions/"+url.PathEscape(execID)+"/confirm", bytes.NewReader(rawReq), "application/json")
 	if err != nil {
 		return err

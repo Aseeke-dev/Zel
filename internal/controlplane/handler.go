@@ -13,9 +13,11 @@ const maxControlPlaneBodyBytes = 1 << 20 // 1 MiB
 
 // Handler exposes Control Plane REST endpoints.
 type Handler struct {
-	svc            *Service
-	evictor        TenantEvictor
-	onAgentRevoked func(workspaceID, agentID string)
+	svc                  *Service
+	evictor              TenantEvictor
+	onAgentRevoked       func(workspaceID, agentID string)
+	onCredentialRevoked  func(workspaceID, credentialID string)
+	onApplicationRevoked func(workspaceID, applicationID string)
 }
 
 type TenantEvictor interface {
@@ -28,6 +30,14 @@ func NewHandler(svc *Service, evictor TenantEvictor) *Handler {
 		svc:     svc,
 		evictor: evictor,
 	}
+}
+
+func (h *Handler) SetOnCredentialRevoked(callback func(workspaceID, credentialID string)) {
+	h.onCredentialRevoked = callback
+}
+
+func (h *Handler) SetOnApplicationRevoked(callback func(workspaceID, applicationID string)) {
+	h.onApplicationRevoked = callback
 }
 
 // RegisterRoutes mounts all Control Plane endpoints onto mux.
@@ -319,6 +329,9 @@ func (h *Handler) handleTransitionLifecycle(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		writeError(w, r, err)
 		return
+	}
+	if in.Status == AppStatusDisabled && h.onApplicationRevoked != nil {
+		h.onApplicationRevoked(tc.Workspace.ID, r.PathValue("id"))
 	}
 	writeJSON(w, http.StatusOK, state)
 }

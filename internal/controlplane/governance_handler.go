@@ -46,6 +46,9 @@ func (h *Handler) handleUpdateCapability(w http.ResponseWriter, r *http.Request)
 		writeInteroperabilityError(w, r, err)
 		return
 	}
+	if in.Enabled != nil && !*in.Enabled && h.onApplicationRevoked != nil {
+		h.onApplicationRevoked(tc.Workspace.ID, updated.ApplicationID)
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -75,6 +78,9 @@ func (h *Handler) handleUnpublishApplication(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		writeInteroperabilityError(w, r, err)
 		return
+	}
+	if h.onApplicationRevoked != nil {
+		h.onApplicationRevoked(tc.Workspace.ID, r.PathValue("id"))
 	}
 	writeJSON(w, http.StatusOK, app)
 }

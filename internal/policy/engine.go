@@ -66,6 +66,7 @@ type EvaluationResult struct {
 	Decision              Decision
 	Reason                string
 	GrantedScopes         []string
+	EffectiveRateLimitRPM *int
 	ConfirmationToken     string
 	ConfirmationTokenHash string
 	ConfirmationExpiresAt *time.Time
@@ -77,19 +78,39 @@ type ActorAuthorizer interface {
 
 type Engine struct {
 	authorizer ActorAuthorizer
+	rules      RuleProvider
 	confirmTTL time.Duration
 }
 
 func NewEngine(pool *pgxpool.Pool) *Engine {
 	var auth ActorAuthorizer
+	var rules RuleProvider
 	if pool != nil {
 		auth = &pgActorAuthorizer{pool: pool}
+		rules = NewPGRuleProvider(pool)
 	}
-	return &Engine{authorizer: auth, confirmTTL: DefaultConfirmationTTL}
+	return &Engine{
+		authorizer: auth,
+		rules:      rules,
+		confirmTTL: DefaultConfirmationTTL,
+	}
 }
 
+func NewEngineWithProviders(auth ActorAuthorizer, rules RuleProvider) *Engine {
+	return &Engine{
+		authorizer: auth,
+		rules:      rules,
+		confirmTTL: DefaultConfirmationTTL,
+	}
+}
+
+// NewEngineWithAuthorizer preserves the policy package test constructor while
+// running without governance rules.
 func NewEngineWithAuthorizer(auth ActorAuthorizer) *Engine {
-	return &Engine{authorizer: auth, confirmTTL: DefaultConfirmationTTL}
+	return &Engine{
+		authorizer: auth,
+		confirmTTL: DefaultConfirmationTTL,
+	}
 }
 
 func (e *Engine) Evaluate(ctx context.Context, actor ActorContext, target TargetContext) (EvaluationResult, error) {
@@ -140,27 +161,62 @@ func (e *Engine) Evaluate(ctx context.Context, actor ActorContext, target Target
 			return EvaluationResult{Decision: DecisionDeny, Reason: "capability is disabled"}, ErrCapabilityDisabled
 		}
 	}
-	for _, required := range target.Capability.RequiredPermissions {
-		if !hasPermission(scopes, required) {
-			return EvaluationResult{Decision: DecisionDeny, Reason: fmt.Sprintf("missing required permission %q", required), GrantedScopes: scopes}, fmt.Errorf("%w: %s", ErrInsufficientScope, required)
+	effectiveScopes := scopes
+	var govOutcome GovernanceOutcome
+	if e.rules != nil {
+		activeRules, err := e.rules.ListActiveRules(ctx, actor.WorkspaceID)
+		if err != nil {
+			return EvaluationResult{Decision: DecisionDeny, Reason: "failed to load governance policies"}, err
+		}
+		govOutcome, err = EvaluateGovernanceRules(activeRules, actor, target)
+		if err != nil {
+			return EvaluationResult{Decision: DecisionDeny, Reason: err.Error()}, err
+		}
+		if govOutcome.HasScopeRestriction {
+			dummyPrincipal := "policy_scope_filter"
+			effectiveScopes = ComputeEffectiveScopes(effectiveScopes, &dummyPrincipal, govOutcome.NarrowedScopes)
 		}
 	}
-	if target.Capability.ConfirmationRequired && !target.HasValidConfirm {
-		plain, hash, err := GenerateConfirmationToken()
+
+	// Per-capability required_permissions check using effectiveScopes.
+	if len(target.Capability.RequiredPermissions) > 0 {
+		for _, reqPerm := range target.Capability.RequiredPermissions {
+			if !hasPermission(effectiveScopes, reqPerm) {
+				reason := fmt.Sprintf("missing required permission %q", reqPerm)
+				return EvaluationResult{
+					Decision:      DecisionDeny,
+					Reason:        reason,
+					GrantedScopes: effectiveScopes,
+				}, fmt.Errorf("%w: %s", ErrInsufficientScope, reqPerm)
+			}
+		}
+	}
+
+	// HITL confirmation gate (triggered by capability flag OR matching governance policy).
+	requiresConfirm := target.Capability.ConfirmationRequired || govOutcome.ForceConfirmation
+	if requiresConfirm && !target.HasValidConfirm {
+		plainToken, tokenHash, err := GenerateConfirmationToken()
 		if err != nil {
 			return EvaluationResult{}, err
 		}
-		expires := time.Now().UTC().Add(e.confirmTTL)
+		expiresAt := time.Now().UTC().Add(e.confirmTTL)
 		return EvaluationResult{
 			Decision:              DecisionConfirmationRequired,
 			Reason:                fmt.Sprintf("capability %q requires explicit confirmation before execution", target.Capability.Name),
-			GrantedScopes:         scopes,
-			ConfirmationToken:     plain,
-			ConfirmationTokenHash: hash,
-			ConfirmationExpiresAt: &expires,
+			GrantedScopes:         effectiveScopes,
+			EffectiveRateLimitRPM: govOutcome.RateLimitRPM,
+			ConfirmationToken:     plainToken,
+			ConfirmationTokenHash: tokenHash,
+			ConfirmationExpiresAt: &expiresAt,
 		}, nil
 	}
-	return EvaluationResult{Decision: DecisionAllow, Reason: "authorized", GrantedScopes: scopes}, nil
+
+	return EvaluationResult{
+		Decision:              DecisionAllow,
+		Reason:                "authorized",
+		GrantedScopes:         effectiveScopes,
+		EffectiveRateLimitRPM: govOutcome.RateLimitRPM,
+	}, nil
 }
 
 func GenerateConfirmationToken() (string, string, error) {

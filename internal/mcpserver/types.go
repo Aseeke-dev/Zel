@@ -169,3 +169,14 @@ func (s *sessionStore) InvalidateActorSessions(workspaceID, actorID string) {
 		}
 	}
 }
+
+// InvalidateWorkspaceSessions revokes active sessions in a workspace.
+func (s *sessionStore) InvalidateWorkspaceSessions(workspaceID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, sess := range s.sessions {
+		if sess.WorkspaceID == workspaceID {
+			delete(s.sessions, id)
+		}
+	}
+}

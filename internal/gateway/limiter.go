@@ -128,6 +128,15 @@ func (l *ExecutionLimiter) Allow(workspaceID, capabilityID string, capRPM *int) 
 	return true, 0
 }
 
+// AllowWithLimit applies an immediate policy override to the capability bucket.
+// The workspace bucket and override bucket are consumed atomically.
+func (l *ExecutionLimiter) AllowWithLimit(workspaceID, capabilityID string, policyRPM, capRPM *int) (bool, time.Duration) {
+	if policyRPM != nil && *policyRPM > 0 {
+		return l.Allow(workspaceID, capabilityID, policyRPM)
+	}
+	return l.Allow(workspaceID, capabilityID, capRPM)
+}
+
 func (l *ExecutionLimiter) sweepIdleLocked(now time.Time) {
 	if now.Sub(l.lastSweep) < 5*time.Minute {
 		return

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"zel/internal/capability"
+	"zel/internal/policy"
 )
 
 var (
@@ -107,7 +108,7 @@ func normalizeMCPTools(workspaceID, appID string, tools []DiscoveredTool, now ti
 			return nil, nil, err
 		}
 
-		out = append(out, capability.CanonicalCapability{
+		normalized := capability.CanonicalCapability{
 			ID:             capID,
 			WorkspaceID:    workspaceID,
 			ApplicationID:  appID,
@@ -133,7 +134,9 @@ func normalizeMCPTools(workspaceID, appID string, tools []DiscoveredTool, now ti
 			Status:               capability.StatusDraft,
 			CreatedAt:            now,
 			UpdatedAt:            now,
-		})
+		}
+		policy.ApplyRiskGuardrails(&normalized)
+		out = append(out, normalized)
 	}
 
 	return out, warnings, nil
