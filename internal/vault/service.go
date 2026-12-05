@@ -558,3 +558,8 @@ func mapVaultDBError(err error) error {
 	}
 	return err
 }
+
+// IsReady reports whether the Vault service has an active database pool and initialized AEAD cipher.
+func (s *Service) IsReady() bool {
+	return s != nil && s.pool != nil && s.cipher != nil
+}

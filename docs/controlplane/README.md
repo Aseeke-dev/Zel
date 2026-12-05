@@ -2,7 +2,7 @@
 
 **Zel** is a multi-tenant, governance-first interoperability control plane and capability registry for AI agents. It connects OpenAPI 3.0/3.1 REST APIs and Model Context Protocol (MCP) servers, normalizes their operations into a Canonical Capability Model, and publishes approved, secret-free capability snapshots to a tenant-scoped Discovery Registry.
 
-> **Scope:** Month 1 Control Plane, ingestion engines, governance lifecycle, and tenant Discovery Registry (`cmd/server`, `cmd/zel`, and `internal/*`).
+> **Scope:** Control Plane, ingestion engines, governance lifecycle, and tenant Discovery Registry (`cmd/server`, `cmd/zel`, and `internal/*`).
 
 ## Documentation files
 

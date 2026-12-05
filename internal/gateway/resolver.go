@@ -279,8 +279,9 @@ func (r *Resolver) resolveTestTarget(ctx context.Context, req ResolveRequest) (R
 		args = []any{req.WorkspaceID, req.ApplicationSlug, req.CapabilityName}
 	}
 
+	var versionID *string
 	err := r.pool.QueryRow(ctx, query, args...).Scan(
-		&c.ID, &c.WorkspaceID, &c.ApplicationID, &c.VersionID, &c.Name, &c.Description,
+		&c.ID, &c.WorkspaceID, &c.ApplicationID, &versionID, &c.Name, &c.Description,
 		&c.SourceProtocol, &execMapRaw, &inSchemaRaw, &outSchemaRaw,
 		&permsRaw, &c.RiskLevel, &c.ConfirmationRequired,
 		&c.TimeoutMs, &c.RateLimitRPM, &c.Enabled, &c.Status, &c.CreatedAt, &c.UpdatedAt,
@@ -294,6 +295,9 @@ func (r *Resolver) resolveTestTarget(ctx context.Context, req ResolveRequest) (R
 			return ResolvedTarget{}, ErrNotFound
 		}
 		return ResolvedTarget{}, fmt.Errorf("resolve test capability: %w", err)
+	}
+	if versionID != nil {
+		c.VersionID = *versionID
 	}
 
 	if connID == nil || connBaseURL == nil || *connBaseURL == "" {

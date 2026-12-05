@@ -101,6 +101,7 @@ type Application struct {
 	WorkspaceID string    `json:"workspace_id"`
 	CreatedBy   string    `json:"created_by"`
 	Name        string    `json:"name"`
+	Slug        string    `json:"slug"`
 	Description string    `json:"description"`
 	Environment string    `json:"environment"`
 	Status      AppStatus `json:"status"`

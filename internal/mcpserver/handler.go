@@ -13,6 +13,7 @@ import (
 	"zel/internal/controlplane"
 	"zel/internal/gateway"
 	"zel/internal/middleware"
+	"zel/internal/policy"
 	"zel/internal/redact"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -435,8 +436,12 @@ func sanitizeJSONValue(value any) (any, error) {
 }
 
 func mapGatewayErrorToMCPRPC(err error) (int, string) {
+	var inputErr *gateway.InputValidationError
 	switch {
-	case errors.Is(err, gateway.ErrInvalidInput):
+	case errors.As(err, &inputErr),
+		errors.Is(err, gateway.ErrInvalidInput),
+		errors.Is(err, gateway.ErrCapabilityNotFound),
+		errors.Is(err, gateway.ErrApplicationNotFound):
 		return CodeInvalidParams, "invalid tool arguments"
 	case errors.Is(err, ErrToolNotFound), errors.Is(err, ErrAppNotFound), errors.Is(err, gateway.ErrNotFound):
 		return CodeInvalidParams, "tool not found"
@@ -444,10 +449,22 @@ func mapGatewayErrorToMCPRPC(err error) (int, string) {
 		errors.Is(err, gateway.ErrForbidden),
 		errors.Is(err, gateway.ErrNotPublished),
 		errors.Is(err, gateway.ErrCapabilityDisabled),
-		errors.Is(err, gateway.ErrCredentialRevoked):
+		errors.Is(err, gateway.ErrCredentialRevoked),
+		errors.Is(err, policy.ErrExplicitPolicyDeny),
+		errors.Is(err, policy.ErrNoMatchingAllowPolicy),
+		errors.Is(err, policy.ErrApplicationNotAllowedForAgent),
+		errors.Is(err, policy.ErrInsufficientScope):
 		return CodeForbidden, "tool execution is not permitted"
+	case errors.Is(err, middleware.ErrAgentTokenInvalid),
+		errors.Is(err, middleware.ErrAgentTokenRevoked),
+		errors.Is(err, middleware.ErrAgentTokenExpired),
+		errors.Is(err, middleware.ErrAgentSuspended),
+		errors.Is(err, policy.ErrActorRevoked):
+		return CodeUnauthenticated, "credential is missing or invalid"
 	case errors.Is(err, gateway.ErrUpstreamTimeout):
 		return CodeUpstreamTimeout, "upstream execution timed out"
+	case errors.Is(err, gateway.ErrUpstreamFailed):
+		return CodeUpstreamFailure, "upstream execution failed"
 	default:
 		return CodeUpstreamFailure, "tool execution failed"
 	}

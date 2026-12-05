@@ -11,9 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"zel/internal/netguard"
 	"zel/internal/vault"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var slugRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`)
@@ -29,11 +30,13 @@ type Service struct {
 // NewService constructs a control plane Service backed by Repository.
 func NewService(repo any) *Service {
 	s := &Service{}
+	if p, ok := repo.(*pgxpool.Pool); ok {
+		postgresStore := NewPostgresStore(p)
+		s.repo = postgresStore
+		s.pool = p
+	}
 	if r, ok := repo.(Repository); ok {
 		s.repo = r
-	}
-	if p, ok := repo.(*pgxpool.Pool); ok {
-		s.pool = p
 	}
 	if pg, ok := repo.(*PostgresStore); ok {
 		s.pool = pg.pool
@@ -79,6 +82,10 @@ func (s *Service) OnboardDeveloper(ctx context.Context, in OnboardInput) (Onboar
 	name := strings.TrimSpace(in.Name)
 	slug := strings.ToLower(strings.TrimSpace(in.WorkspaceSlug))
 	wsName := strings.TrimSpace(in.WorkspaceName)
+	if slug == "" {
+		slug = strings.ToLower(strings.TrimSpace(wsName))
+	}
+	slug = strings.NewReplacer(" ", "-", "_", "-").Replace(slug)
 
 	if email == "" || !strings.Contains(email, "@") {
 		return OnboardResult{}, fmt.Errorf("%w: valid email is required", ErrInvalidInput)
@@ -229,6 +236,7 @@ func (s *Service) DeleteCurrentWorkspace(ctx context.Context, workspaceID, devel
 
 type CreateApplicationInput struct {
 	Name        string `json:"name"`
+	Slug        string `json:"slug,omitempty"`
 	Description string `json:"description"`
 	Environment string `json:"environment"`
 }
@@ -251,6 +259,9 @@ func (s *Service) CreateApplication(ctx context.Context, workspaceID, developerI
 	if err != nil {
 		return Application{}, err
 	}
+	if ws.ID == "" {
+		return Application{}, ErrNotFound
+	}
 	currentCount, err := s.repo.CountApplications(ctx, workspaceID)
 	if err != nil {
 		return Application{}, err
@@ -265,11 +276,18 @@ func (s *Service) CreateApplication(ctx context.Context, workspaceID, developerI
 	}
 
 	now := time.Now().UTC()
+	slug := strings.ToLower(strings.TrimSpace(in.Slug))
+	if slug == "" {
+		slug = strings.ToLower(strings.TrimSpace(name))
+	}
+	slug = strings.NewReplacer(" ", "-", "_", "-").Replace(slug)
+
 	app := Application{
 		ID:          appID,
 		WorkspaceID: workspaceID,
 		CreatedBy:   developerID,
 		Name:        name,
+		Slug:        slug,
 		Description: strings.TrimSpace(in.Description),
 		Environment: env,
 		Status:      AppStatusDraft,

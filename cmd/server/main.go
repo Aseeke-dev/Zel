@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -82,10 +83,24 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"ok","service":"zel-control-plane"}` + "\n"))
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		dbOK := pool != nil && pool.Ping(ctx) == nil
+		vaultOK := vaultSvc != nil && vaultSvc.IsReady()
+		w.Header().Set("Content-Type", "application/json")
+		if !dbOK || !vaultOK {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "not_ready", "database": dbOK, "vault": vaultOK})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ready", "database": true, "vault": true})
 	})
 
 	handler := controlplane.NewHandler(svc, rateLimiter)
@@ -121,6 +136,7 @@ func main() {
 		mcpHandler.InvalidateWorkspaceSessions(workspaceID)
 	})
 	handler.RegisterAgentRoutes(mux, protect)
+	handler.RegisterObservabilityRoutes(mux)
 
 	agentAuth := middleware.NewPGAgentAuthenticator(pool)
 	agentAndDeveloperAuth := middleware.AgentOrDeveloperAuth(agentAuth, protect)
@@ -138,7 +154,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           middleware.RequestID(mux),
+		Handler:           middleware.RequestID(middleware.StructuredAccessLogger(os.Stdout)(mux)),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,

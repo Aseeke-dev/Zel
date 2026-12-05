@@ -29,6 +29,8 @@ const (
 
 var (
 	ErrNotFound            = errors.New("gateway: resource not found")
+	ErrCapabilityNotFound  = errors.New("gateway: capability not found")
+	ErrApplicationNotFound = errors.New("gateway: application not found")
 	ErrForbidden           = errors.New("gateway: forbidden")
 	ErrNotPublished        = errors.New("gateway: application is not published")
 	ErrCapabilityDisabled  = errors.New("gateway: capability is disabled")

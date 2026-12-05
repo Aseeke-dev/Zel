@@ -191,9 +191,9 @@ func (s *PostgresStore) CreateApplicationWithOwner(ctx context.Context, app Appl
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO applications (id, workspace_id, created_by, name, description, environment, status, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, app.ID, app.WorkspaceID, app.CreatedBy, app.Name, app.Description, app.Environment, app.Status, app.CreatedAt, app.UpdatedAt)
+		INSERT INTO applications (id, workspace_id, created_by, name, slug, description, environment, status, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`, app.ID, app.WorkspaceID, app.CreatedBy, app.Name, app.Slug, app.Description, app.Environment, app.Status, app.CreatedAt, app.UpdatedAt)
 	if err != nil {
 		return mapDBError(err)
 	}
@@ -215,12 +215,12 @@ func (s *PostgresStore) CreateApplicationWithOwner(ctx context.Context, app Appl
 func (s *PostgresStore) GetApplication(ctx context.Context, workspaceID, developerID, appID string) (Application, error) {
 	var app Application
 	err := s.pool.QueryRow(ctx, `
-		SELECT a.id, a.workspace_id, a.created_by, a.name, a.description, a.environment, a.status, a.created_at, a.updated_at
+		SELECT a.id, a.workspace_id, a.created_by, a.name, a.slug, a.description, a.environment, a.status, a.created_at, a.updated_at
 		FROM applications a
 		JOIN application_members am ON am.application_id = a.id
 		WHERE a.workspace_id = $1 AND am.developer_id = $2 AND a.id = $3
 	`, workspaceID, developerID, appID).Scan(
-		&app.ID, &app.WorkspaceID, &app.CreatedBy, &app.Name,
+		&app.ID, &app.WorkspaceID, &app.CreatedBy, &app.Name, &app.Slug,
 		&app.Description, &app.Environment, &app.Status, &app.CreatedAt, &app.UpdatedAt,
 	)
 	if err != nil {
@@ -231,7 +231,7 @@ func (s *PostgresStore) GetApplication(ctx context.Context, workspaceID, develop
 
 func (s *PostgresStore) ListApplications(ctx context.Context, workspaceID, developerID string, filter ApplicationFilter) ([]Application, error) {
 	query := `
-		SELECT a.id, a.workspace_id, a.created_by, a.name, a.description, a.environment, a.status, a.created_at, a.updated_at
+		SELECT a.id, a.workspace_id, a.created_by, a.name, a.slug, a.description, a.environment, a.status, a.created_at, a.updated_at
 		FROM applications a
 		JOIN application_members am ON am.application_id = a.id
 		WHERE a.workspace_id = $1 AND am.developer_id = $2
@@ -276,7 +276,7 @@ func (s *PostgresStore) ListApplications(ctx context.Context, workspaceID, devel
 	for rows.Next() {
 		var app Application
 		if err := rows.Scan(
-			&app.ID, &app.WorkspaceID, &app.CreatedBy, &app.Name,
+			&app.ID, &app.WorkspaceID, &app.CreatedBy, &app.Name, &app.Slug,
 			&app.Description, &app.Environment, &app.Status, &app.CreatedAt, &app.UpdatedAt,
 		); err != nil {
 			return nil, mapDBError(err)
@@ -330,13 +330,13 @@ func lockAppForMutation(ctx context.Context, tx pgx.Tx, workspaceID, developerID
 	var app Application
 	var role AppMemberRole
 	err := tx.QueryRow(ctx, `
-		SELECT a.id, a.workspace_id, a.created_by, a.name, a.description, a.environment, a.status, a.created_at, a.updated_at, am.role
+		SELECT a.id, a.workspace_id, a.created_by, a.name, a.slug, a.description, a.environment, a.status, a.created_at, a.updated_at, am.role
 		FROM applications a
 		JOIN application_members am ON am.application_id = a.id
 		WHERE a.workspace_id = $1 AND am.developer_id = $2 AND a.id = $3
 		FOR UPDATE OF a
 	`, workspaceID, developerID, appID).Scan(
-		&app.ID, &app.WorkspaceID, &app.CreatedBy, &app.Name,
+		&app.ID, &app.WorkspaceID, &app.CreatedBy, &app.Name, &app.Slug,
 		&app.Description, &app.Environment, &app.Status, &app.CreatedAt, &app.UpdatedAt, &role,
 	)
 	if err != nil {

@@ -63,6 +63,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runMCPCmd(args[1:])
 	case "agents":
 		return runAgentsCmd(args[1:])
+	case "audit":
+		return runAuditCmd(args[1:])
 	case "policy":
 		return runPolicyCmd(args[1:])
 	default:
