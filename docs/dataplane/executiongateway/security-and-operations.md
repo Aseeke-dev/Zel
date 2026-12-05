@@ -7,11 +7,12 @@ rate-limiting middleware. The handler obtains workspace and developer identity
 from middleware context; clients cannot choose the workspace by supplying a
 request-body field.
 
-The agent-facing MCP endpoints use the same tenant middleware. MCP sessions
-are bound to a workspace, developer, and endpoint and are stored in process
-memory with a 30-minute expiry. Session IDs are not substitutes for bearer
-authentication. In a multi-instance deployment, session requests must reach
-the instance that created the session unless session storage is externalized.
+The agent-facing MCP endpoints accept developer API keys or agent credentials.
+MCP sessions are bound to a workspace, actor, and endpoint and are stored in
+process memory with a 30-minute expiry. Session IDs are not substitutes for
+bearer authentication. In a multi-instance deployment, session requests must
+reach the instance that created the session unless session storage is
+externalized.
 
 The policy engine then applies:
 
@@ -35,6 +36,16 @@ checks. While the authorizer can look up application-specific roles, a
 non-empty supplied workspace role takes precedence in the current request
 path. API keys default to `["*"]` in the database schema; a dedicated CLI/API
 workflow for changing per-key scopes is not part of this phase.
+
+Agent credentials are SHA-256 hashed, revocable, and optionally expiring.
+Agent clients have an application allowlist and ceiling scopes. For delegated
+requests, Zel loads an active principal grant from PostgreSQL and intersects
+that grant with the agent ceiling. `X-Zel-Principal-Id` selects a principal
+with an existing grant; caller-supplied `X-Zel-Delegated-Scopes` can only
+narrow the stored grant and is never treated as proof of authorization.
+Agent credentials cannot access test mode. Agent execution history and
+confirmation are restricted to that agent, and confirmation rechecks current
+delegation policy.
 
 ## Confirmation and pending work
 

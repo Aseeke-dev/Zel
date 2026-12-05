@@ -171,6 +171,16 @@ func (s *ExecutionStore) List(ctx context.Context, workspaceID string, f ListExe
 		args = append(args, string(f.Mode))
 		argIdx++
 	}
+	if f.ActorType != "" {
+		clauses = append(clauses, "actor_type = $"+strconv.Itoa(argIdx))
+		args = append(args, f.ActorType)
+		argIdx++
+	}
+	if f.ActorID != "" {
+		clauses = append(clauses, "actor_id = $"+strconv.Itoa(argIdx))
+		args = append(args, f.ActorID)
+		argIdx++
+	}
 
 	query := fmt.Sprintf(`
 		SELECT

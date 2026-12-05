@@ -109,10 +109,23 @@ func main() {
 		gateway.NewPGAuditRecorder(pool),
 	)
 	gwHandler := gateway.NewHandler(gwEngine)
-	gwHandler.RegisterRoutes(mux, protect)
-
 	mcpHandler := mcpserver.NewHandler(pool, gwEngine)
-	mcpHandler.RegisterRoutes(mux, protect)
+	handler.SetOnAgentRevoked(mcpHandler.InvalidateActorSessions)
+	handler.RegisterAgentRoutes(mux, protect)
+
+	agentAuth := middleware.NewPGAgentAuthenticator(pool)
+	agentAndDeveloperAuth := middleware.AgentOrDeveloperAuth(agentAuth, protect)
+	agentAndDeveloperProtect := func(next http.Handler) http.Handler {
+		return agentAndDeveloperAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, isAgent := middleware.AgentFromContext(r.Context()); isAgent {
+				rateLimiter.Middleware(next).ServeHTTP(w, r)
+				return
+			}
+			next.ServeHTTP(w, r)
+		}))
+	}
+	gwHandler.RegisterRoutes(mux, agentAndDeveloperProtect)
+	mcpHandler.RegisterRoutes(mux, agentAndDeveloperProtect)
 
 	srv := &http.Server{
 		Addr:              ":" + port,

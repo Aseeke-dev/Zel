@@ -92,7 +92,7 @@ func (h *Handler) HandleDeleteSession(w http.ResponseWriter, r *http.Request) {
 
 	sessionID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
 	if sessionID != "" && h.sessions != nil {
-		_, actorID := tenantActor(tenant)
+		_, actorID := requestActorIdentity(r.Context(), tenant)
 		if sess, exists := h.sessions.get(sessionID); exists &&
 			sess.WorkspaceID == tenant.Workspace.ID &&
 			sess.ActorID == actorID &&
@@ -114,8 +114,15 @@ func (h *Handler) serveMCP(w http.ResponseWriter, r *http.Request, appSlug strin
 		return
 	}
 
-	actorType, actorID := tenantActor(tenant)
+	actorType, actorID := requestActorIdentity(r.Context(), tenant)
 	grantedScopes := append([]string(nil), tenant.GrantedScopes...)
+	var agent *middleware.AgentContext
+	if ac, isAgent := middleware.AgentFromContext(r.Context()); isAgent {
+		agent = &ac
+		actorType = "agent"
+		actorID = ac.AgentID
+		grantedScopes = append([]string(nil), ac.EffectiveScopes...)
+	}
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxMCPRequestBytes+1))
 	if err != nil {
@@ -202,9 +209,13 @@ func (h *Handler) serveMCP(w http.ResponseWriter, r *http.Request, appSlug strin
 			"serverInfo": map[string]any{"name": "zel-mcp-gateway", "version": "1.0.0"},
 		})
 	case "tools/list":
-		h.handleToolsList(w, r.Context(), req, tenant.Workspace.ID, appSlug, grantedScopes)
+		var allowedApplicationIDs []string
+		if agent != nil {
+			allowedApplicationIDs = agent.AllowedApplicationIDs
+		}
+		h.handleToolsList(w, r.Context(), req, tenant.Workspace.ID, appSlug, grantedScopes, allowedApplicationIDs)
 	case "tools/call":
-		h.handleToolsCall(w, r, req, tenant.Workspace.ID, appSlug, actorType, actorID, tenant.APIKeyID, string(tenant.Role), grantedScopes)
+		h.handleToolsCall(w, r, req, tenant.Workspace.ID, appSlug, actorType, actorID, tenant.APIKeyID, string(tenant.Role), grantedScopes, agent)
 	default:
 		if req.IsNotification() {
 			w.WriteHeader(http.StatusAccepted)
@@ -259,8 +270,9 @@ func (h *Handler) handleToolsList(
 	req RPCRequest,
 	workspaceID, appSlug string,
 	grantedScopes []string,
+	allowedApplicationIDs []string,
 ) {
-	tools, err := DiscoverTools(ctx, h.catalog, workspaceID, appSlug, grantedScopes)
+	tools, err := DiscoverToolsForAgent(ctx, h.catalog, workspaceID, appSlug, grantedScopes, allowedApplicationIDs)
 	if err != nil {
 		if errors.Is(err, ErrAppNotFound) {
 			writeRPCError(w, http.StatusOK, req.ID, CodeInvalidParams, "published application not found")
@@ -285,6 +297,7 @@ func (h *Handler) handleToolsCall(
 	req RPCRequest,
 	workspaceID, appSlug, actorType, actorID, apiKeyID, role string,
 	grantedScopes []string,
+	agent *middleware.AgentContext,
 ) {
 	var params CallToolParams
 	if len(req.Params) == 0 || json.Unmarshal(req.Params, &params) != nil || strings.TrimSpace(params.Name) == "" {
@@ -309,7 +322,7 @@ func (h *Handler) handleToolsCall(
 	if requestID == "" {
 		requestID = strings.TrimSpace(r.Header.Get("X-Request-ID"))
 	}
-	execResp, execErr := h.executor.Execute(r.Context(), gateway.ExecuteRequest{
+	executeReq := gateway.ExecuteRequest{
 		RequestID:       requestID,
 		WorkspaceID:     workspaceID,
 		ApplicationSlug: targetAppSlug,
@@ -321,7 +334,14 @@ func (h *Handler) handleToolsCall(
 		Role:            role,
 		GrantedScopes:   grantedScopes,
 		Mode:            gateway.ModeLive,
-	})
+	}
+	if agent != nil {
+		executeReq.GrantedScopes = agent.AgentScopes
+		executeReq.AllowedApplicationIDs = agent.AllowedApplicationIDs
+		executeReq.DelegatedScopes = agent.DelegatedScopes
+		executeReq.PrincipalID = agent.PrincipalID
+	}
+	execResp, execErr := h.executor.Execute(r.Context(), executeReq)
 	if execResp.ExecutionID != "" {
 		w.Header().Set("X-Zel-Execution-Id", execResp.ExecutionID)
 	}
@@ -387,6 +407,13 @@ func tenantActor(tenant controlplane.TenantContext) (string, string) {
 		return "developer", tenant.DeveloperID
 	}
 	return "workspace", tenant.Workspace.ID
+}
+
+func requestActorIdentity(ctx context.Context, tenant controlplane.TenantContext) (string, string) {
+	if agent, ok := middleware.AgentFromContext(ctx); ok {
+		return "agent", agent.AgentID
+	}
+	return tenantActor(tenant)
 }
 
 func sanitizeJSONValue(value any) (any, error) {

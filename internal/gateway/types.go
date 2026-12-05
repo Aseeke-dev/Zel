@@ -117,6 +117,8 @@ type ListExecutionsFilter struct {
 	CapabilityID  string
 	Status        ExecutionStatus
 	Mode          ExecutionMode
+	ActorType     string
+	ActorID       string
 	Limit         int
 	Offset        int
 }

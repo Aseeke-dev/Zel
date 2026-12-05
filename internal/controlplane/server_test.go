@@ -69,6 +69,7 @@ func setupTestServerWithOptions(t *testing.T, withVault bool, netOpts netguard.O
 	mux := http.NewServeMux()
 	handler := controlplane.NewHandler(svc, rateLimiter)
 	handler.RegisterRoutes(mux, protect)
+	handler.RegisterAgentRoutes(mux, protect)
 
 	ts := httptest.NewServer(middleware.RequestID(mux))
 	t.Cleanup(ts.Close)

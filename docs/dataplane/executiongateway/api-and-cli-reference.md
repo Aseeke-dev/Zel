@@ -1,9 +1,10 @@
 # HTTP API and CLI Reference
 
-For JSON-RPC agent-facing MCP requests, see
-[Agent-Facing MCP](agent-mcp.md).
+For JSON-RPC agent-facing MCP requests, see [Agent-Facing MCP](agent-mcp.md).
+For agent credentials and delegated grants, see
+[Agent identities and delegated authorization](agent-identity.md).
 
-All routes in this document require tenant authentication:
+Developer routes in this document require tenant authentication:
 
 ```http
 Authorization: Bearer <zel_api_key>
@@ -187,6 +188,29 @@ routing.
 
 The CLI uses the profile configured by `zel init` (or `ZEL_API_KEY`) and the
 configured Zel API URL. Use `--json` for raw response output.
+
+### Manage agent clients
+
+Agent management endpoints require a workspace owner or admin developer key.
+Agent credentials can call live execution, confirmation/history, and MCP routes,
+but cannot use the test endpoint.
+
+```sh
+zel agents create --name "Travel Assistant" \
+  --apps app_hotels --scopes hotels:read,hotels:book --expires-hours 720
+zel agents list
+zel agents token agt_<id> --label backup --expires-hours 168
+zel agents grant agt_<id> --principal dev_<id> --scopes hotels:read
+zel agents delegations agt_<id>
+zel agents ungrant agt_<id> --principal dev_<id>
+zel agents revoke agt_<id> --cred agk_<id>
+zel agents revoke agt_<id>
+```
+
+The raw `zel_agt_...` token is returned once at creation. A delegated MCP or
+execution request sets `X-Zel-Principal-Id` to a principal with an active
+database grant. `X-Zel-Delegated-Scopes` is optional and may further narrow
+that grant; it cannot expand it.
 
 ### Invoke a published capability
 

@@ -52,22 +52,24 @@ func (e *RateLimitError) Unwrap() error {
 
 // ExecuteRequest captures the normalized runtime invocation input entering the Gateway.
 type ExecuteRequest struct {
-	WorkspaceID       string
-	CapabilityID      string
-	ApplicationID     string
-	ApplicationSlug   string
-	CapabilityName    string
-	Mode              ExecutionMode
-	Arguments         map[string]any
-	RequestID         string
-	ActorType         string
-	ActorID           string
-	APIKeyID          string
-	Role              string
-	GrantedScopes     []string
-	ExecutionID       string
-	ConfirmationToken string
-	PrincipalID       *string
+	WorkspaceID           string
+	CapabilityID          string
+	ApplicationID         string
+	ApplicationSlug       string
+	CapabilityName        string
+	Mode                  ExecutionMode
+	Arguments             map[string]any
+	RequestID             string
+	ActorType             string
+	ActorID               string
+	APIKeyID              string
+	Role                  string
+	GrantedScopes         []string
+	AllowedApplicationIDs []string
+	DelegatedScopes       []string
+	ExecutionID           string
+	ConfirmationToken     string
+	PrincipalID           *string
 }
 
 // ExecuteResponse is the structured result returned by the Execution Gateway.
@@ -100,13 +102,17 @@ type ConfirmationRequiredError struct {
 func (e *ConfirmationRequiredError) Error() string { return e.Message }
 
 type ConfirmRequest struct {
-	WorkspaceID       string
-	ExecutionID       string
-	ConfirmationToken string
-	ActorType         string
-	ActorID           string
-	Role              string
-	APIKeyID          string
+	WorkspaceID           string
+	ExecutionID           string
+	ConfirmationToken     string
+	ActorType             string
+	ActorID               string
+	Role                  string
+	APIKeyID              string
+	PrincipalID           *string
+	AllowedApplicationIDs []string
+	GrantedScopes         []string
+	DelegatedScopes       []string
 }
 
 // Engine is the stateless Data Plane orchestrator for capability invocations.
@@ -246,13 +252,17 @@ func (e *Engine) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 
 	if req.ExecutionID != "" && req.ConfirmationToken != "" {
 		return e.ConfirmExecution(ctx, ConfirmRequest{
-			WorkspaceID:       req.WorkspaceID,
-			ExecutionID:       req.ExecutionID,
-			ConfirmationToken: req.ConfirmationToken,
-			ActorType:         actorType,
-			ActorID:           req.ActorID,
-			Role:              req.Role,
-			APIKeyID:          req.APIKeyID,
+			WorkspaceID:           req.WorkspaceID,
+			ExecutionID:           req.ExecutionID,
+			ConfirmationToken:     req.ConfirmationToken,
+			ActorType:             actorType,
+			ActorID:               req.ActorID,
+			Role:                  req.Role,
+			APIKeyID:              req.APIKeyID,
+			PrincipalID:           req.PrincipalID,
+			AllowedApplicationIDs: req.AllowedApplicationIDs,
+			GrantedScopes:         req.GrantedScopes,
+			DelegatedScopes:       req.DelegatedScopes,
 		})
 	}
 
@@ -292,14 +302,16 @@ func (e *Engine) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 
 	if e.policyEngine != nil {
 		eval, policyErr := e.policyEngine.Evaluate(ctx, policy.ActorContext{
-			WorkspaceID:   target.WorkspaceID,
-			ApplicationID: target.ApplicationID,
-			ActorType:     actorType,
-			ActorID:       req.ActorID,
-			APIKeyID:      req.APIKeyID,
-			PrincipalID:   req.PrincipalID,
-			Role:          req.Role,
-			GrantedScopes: req.GrantedScopes,
+			WorkspaceID:           target.WorkspaceID,
+			ApplicationID:         target.ApplicationID,
+			ActorType:             actorType,
+			ActorID:               req.ActorID,
+			APIKeyID:              req.APIKeyID,
+			PrincipalID:           req.PrincipalID,
+			Role:                  req.Role,
+			AllowedApplicationIDs: req.AllowedApplicationIDs,
+			GrantedScopes:         req.GrantedScopes,
+			DelegatedScopes:       req.DelegatedScopes,
 		}, policy.TargetContext{
 			ApplicationID:   target.ApplicationID,
 			ApplicationName: target.ApplicationName,
@@ -346,6 +358,8 @@ func (e *Engine) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 			case errors.Is(policyErr, policy.ErrCapabilityDisabled):
 				return ExecuteResponse{}, ErrCapabilityDisabled
 			case errors.Is(policyErr, policy.ErrInsufficientRole):
+				return ExecuteResponse{}, ErrForbidden
+			case errors.Is(policyErr, policy.ErrApplicationNotAllowedForAgent):
 				return ExecuteResponse{}, ErrForbidden
 			default:
 				return ExecuteResponse{}, ErrForbidden
@@ -580,22 +594,53 @@ func (e *Engine) ConfirmExecution(ctx context.Context, req ConfirmRequest) (Exec
 	if !ok {
 		return ExecuteResponse{}, ErrInvalidConfirmation
 	}
-	rec, err := consumer.ConsumeConfirmation(ctx, req.WorkspaceID, req.ExecutionID, policy.HashConfirmationToken(req.ConfirmationToken))
+	pending, err := e.store.GetByID(ctx, req.WorkspaceID, req.ExecutionID)
 	if err != nil {
-		return ExecuteResponse{}, fmt.Errorf("%w", ErrInvalidConfirmation)
+		return ExecuteResponse{}, ErrInvalidConfirmation
 	}
 	role := strings.ToLower(strings.TrimSpace(req.Role))
-	if rec.ActorID != req.ActorID && role != "owner" && role != "maintainer" {
-		return ExecuteResponse{}, ErrForbidden
+	actorMismatch := pending.ActorID != req.ActorID
+	if req.ActorType != "" && pending.ActorType != req.ActorType {
+		actorMismatch = true
+	}
+	if actorMismatch {
+		if role != "owner" && role != "maintainer" {
+			return ExecuteResponse{}, ErrForbidden
+		}
 	}
 
 	target, err := e.resolver.Resolve(ctx, ResolveRequest{
 		WorkspaceID:  req.WorkspaceID,
-		CapabilityID: rec.CapabilityID,
-		Mode:         rec.Mode,
+		CapabilityID: pending.CapabilityID,
+		Mode:         pending.Mode,
 	})
 	if err != nil {
 		return ExecuteResponse{}, err
+	}
+	if req.ActorType == "agent" && e.policyEngine != nil {
+		_, policyErr := e.policyEngine.Evaluate(ctx, policy.ActorContext{
+			WorkspaceID:           req.WorkspaceID,
+			ApplicationID:         target.ApplicationID,
+			ActorType:             req.ActorType,
+			ActorID:               req.ActorID,
+			PrincipalID:           req.PrincipalID,
+			AllowedApplicationIDs: req.AllowedApplicationIDs,
+			GrantedScopes:         req.GrantedScopes,
+			DelegatedScopes:       req.DelegatedScopes,
+		}, policy.TargetContext{
+			ApplicationID:   target.ApplicationID,
+			AppStatus:       target.AppStatus,
+			Mode:            string(pending.Mode),
+			Capability:      target.Capability,
+			HasValidConfirm: true,
+		})
+		if policyErr != nil {
+			return ExecuteResponse{}, ErrForbidden
+		}
+	}
+	rec, err := consumer.ConsumeConfirmation(ctx, req.WorkspaceID, req.ExecutionID, policy.HashConfirmationToken(req.ConfirmationToken))
+	if err != nil {
+		return ExecuteResponse{}, fmt.Errorf("%w", ErrInvalidConfirmation)
 	}
 
 	timeoutMs := clampTimeoutMs(target.Capability.TimeoutMs)

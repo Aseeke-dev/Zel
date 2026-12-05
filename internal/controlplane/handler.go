@@ -13,8 +13,9 @@ const maxControlPlaneBodyBytes = 1 << 20 // 1 MiB
 
 // Handler exposes Control Plane REST endpoints.
 type Handler struct {
-	svc     *Service
-	evictor TenantEvictor
+	svc            *Service
+	evictor        TenantEvictor
+	onAgentRevoked func(workspaceID, agentID string)
 }
 
 type TenantEvictor interface {

@@ -21,13 +21,14 @@ import (
 const DefaultConfirmationTTL = 15 * time.Minute
 
 var (
-	ErrActorRevoked          = errors.New("policy: actor or api key has been revoked")
-	ErrActorNotMember        = errors.New("policy: actor is not an active member of workspace")
-	ErrInsufficientRole      = errors.New("policy: owner or maintainer role required for test execution")
-	ErrInsufficientScope     = errors.New("policy: missing required capability permission")
-	ErrApplicationNotAllowed = errors.New("policy: application is not published")
-	ErrCapabilityDisabled    = errors.New("policy: capability is disabled")
-	ErrInvalidConfirmation   = errors.New("policy: invalid, expired, or already-used confirmation token")
+	ErrActorRevoked                  = errors.New("policy: actor or api key has been revoked")
+	ErrActorNotMember                = errors.New("policy: actor is not an active member of workspace")
+	ErrInsufficientRole              = errors.New("policy: owner or maintainer role required for test execution")
+	ErrInsufficientScope             = errors.New("policy: missing required capability permission")
+	ErrApplicationNotAllowed         = errors.New("policy: application is not published")
+	ErrApplicationNotAllowedForAgent = errors.New("policy: agent is not authorized to access target application")
+	ErrCapabilityDisabled            = errors.New("policy: capability is disabled")
+	ErrInvalidConfirmation           = errors.New("policy: invalid, expired, or already-used confirmation token")
 )
 
 type Decision string
@@ -39,14 +40,16 @@ const (
 )
 
 type ActorContext struct {
-	WorkspaceID   string
-	ApplicationID string
-	ActorType     string
-	ActorID       string
-	APIKeyID      string
-	PrincipalID   *string
-	Role          string
-	GrantedScopes []string
+	WorkspaceID           string
+	ApplicationID         string
+	ActorType             string
+	ActorID               string
+	APIKeyID              string
+	PrincipalID           *string
+	Role                  string
+	AllowedApplicationIDs []string
+	GrantedScopes         []string
+	DelegatedScopes       []string
 }
 
 type TargetContext struct {
@@ -109,11 +112,23 @@ func (e *Engine) Evaluate(ctx context.Context, actor ActorContext, target Target
 			scopes = dbScopes
 		}
 	}
+	if actor.ActorType == "agent" {
+		if !IsApplicationAllowed(actor.AllowedApplicationIDs, target.ApplicationID) {
+			return EvaluationResult{
+				Decision: DecisionDeny,
+				Reason:   fmt.Sprintf("agent %s is not permitted to access application %s", actor.ActorID, target.ApplicationID),
+			}, ErrApplicationNotAllowedForAgent
+		}
+		scopes = ComputeEffectiveScopes(scopes, actor.PrincipalID, actor.DelegatedScopes)
+	}
 	mode := strings.ToLower(strings.TrimSpace(target.Mode))
 	if mode == "" {
 		mode = "live"
 	}
 	if mode == "test" {
+		if actor.ActorType == "agent" {
+			return EvaluationResult{Decision: DecisionDeny, Reason: "agent clients cannot run pre-publish test executions"}, ErrInsufficientRole
+		}
 		if role != "owner" && role != "maintainer" {
 			return EvaluationResult{Decision: DecisionDeny, Reason: "only application owners or maintainers can run pre-publish test executions"}, ErrInsufficientRole
 		}

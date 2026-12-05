@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"zel/internal/controlplane"
+	"zel/internal/middleware"
 )
 
 const MaxExecuteBodyBytes int64 = 1 << 20 // 1 MiB inbound payload limit
@@ -111,20 +112,37 @@ func (h *Handler) HandleExecute(w http.ResponseWriter, r *http.Request) {
 		actorType = "workspace"
 		actorID = tenant.Workspace.ID
 	}
+	var (
+		principalID           *string
+		allowedApplicationIDs []string
+		delegatedScopes       []string
+		grantedScopes         = tenant.GrantedScopes
+	)
+	if agent, isAgent := middleware.AgentFromContext(r.Context()); isAgent {
+		actorType = "agent"
+		actorID = agent.AgentID
+		principalID = agent.PrincipalID
+		allowedApplicationIDs = agent.AllowedApplicationIDs
+		grantedScopes = agent.AgentScopes
+		delegatedScopes = agent.DelegatedScopes
+	}
 
 	resp, execErr := h.engine.Execute(r.Context(), ExecuteRequest{
-		WorkspaceID:     tenant.Workspace.ID,
-		CapabilityID:    capID,
-		ApplicationSlug: appSlug,
-		CapabilityName:  capName,
-		Mode:            ModeLive,
-		Arguments:       payload.Arguments,
-		RequestID:       reqID,
-		ActorType:       actorType,
-		ActorID:         actorID,
-		APIKeyID:        tenant.APIKeyID,
-		Role:            string(tenant.Role),
-		GrantedScopes:   tenant.GrantedScopes,
+		WorkspaceID:           tenant.Workspace.ID,
+		CapabilityID:          capID,
+		ApplicationSlug:       appSlug,
+		CapabilityName:        capName,
+		Mode:                  ModeLive,
+		Arguments:             payload.Arguments,
+		RequestID:             reqID,
+		ActorType:             actorType,
+		ActorID:               actorID,
+		APIKeyID:              tenant.APIKeyID,
+		Role:                  string(tenant.Role),
+		GrantedScopes:         grantedScopes,
+		AllowedApplicationIDs: allowedApplicationIDs,
+		DelegatedScopes:       delegatedScopes,
+		PrincipalID:           principalID,
 	})
 
 	if resp.ExecutionID != "" {
@@ -163,17 +181,33 @@ func (h *Handler) HandleConfirmExecution(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	actorID := tenant.Developer.ID
+	actorType := "developer"
+	var principalID *string
+	var allowedApplicationIDs, grantedScopes, delegatedScopes []string
 	if actorID == "" {
 		actorID = tenant.Workspace.ID
+		actorType = "workspace"
+	}
+	if agent, isAgent := middleware.AgentFromContext(r.Context()); isAgent {
+		actorID = agent.AgentID
+		actorType = "agent"
+		principalID = agent.PrincipalID
+		allowedApplicationIDs = agent.AllowedApplicationIDs
+		grantedScopes = agent.AgentScopes
+		delegatedScopes = agent.DelegatedScopes
 	}
 	resp, err := h.engine.ConfirmExecution(r.Context(), ConfirmRequest{
-		WorkspaceID:       tenant.Workspace.ID,
-		ExecutionID:       execID,
-		ConfirmationToken: token,
-		ActorType:         "developer",
-		ActorID:           actorID,
-		APIKeyID:          tenant.APIKeyID,
-		Role:              string(tenant.Role),
+		WorkspaceID:           tenant.Workspace.ID,
+		ExecutionID:           execID,
+		ConfirmationToken:     token,
+		ActorType:             actorType,
+		ActorID:               actorID,
+		APIKeyID:              tenant.APIKeyID,
+		Role:                  string(tenant.Role),
+		PrincipalID:           principalID,
+		AllowedApplicationIDs: allowedApplicationIDs,
+		GrantedScopes:         grantedScopes,
+		DelegatedScopes:       delegatedScopes,
 	})
 	if err != nil {
 		h.writeExecutionError(w, reqID, resp, err)
@@ -188,6 +222,10 @@ func (h *Handler) HandleTestCapability(w http.ResponseWriter, r *http.Request) {
 	tenant, ok := controlplane.TenantFromContext(r.Context())
 	if !ok || tenant.Workspace.ID == "" {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized", "missing tenant authentication context", reqID)
+		return
+	}
+	if _, isAgent := middleware.AgentFromContext(r.Context()); isAgent {
+		writeJSONError(w, http.StatusForbidden, "forbidden", "agent clients cannot run pre-publish test executions", reqID)
 		return
 	}
 	appID := strings.TrimSpace(r.PathValue("id"))
@@ -252,6 +290,10 @@ func (h *Handler) HandleListExecutions(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.Limit = limit
 	}
+	if agent, isAgent := middleware.AgentFromContext(r.Context()); isAgent {
+		filter.ActorType = "agent"
+		filter.ActorID = agent.AgentID
+	}
 	if offsetStr := strings.TrimSpace(q.Get("offset")); offsetStr != "" {
 		offset, err := strconv.Atoi(offsetStr)
 		if err != nil || offset < 0 {
@@ -297,6 +339,11 @@ func (h *Handler) HandleGetExecution(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSONError(w, http.StatusInternalServerError, "internal_error", "failed to load execution", reqID)
+		return
+	}
+	if agent, isAgent := middleware.AgentFromContext(r.Context()); isAgent &&
+		(rec.ActorType != "agent" || rec.ActorID != agent.AgentID) {
+		writeJSONError(w, http.StatusNotFound, "not_found", "execution not found", reqID)
 		return
 	}
 

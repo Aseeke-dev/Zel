@@ -61,6 +61,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runExecutionsCmd(args[1:])
 	case "mcp":
 		return runMCPCmd(args[1:])
+	case "agents":
+		return runAgentsCmd(args[1:])
 	default:
 		printRootUsage(stderr)
 		return fmt.Errorf("unknown command %q", args[0])
@@ -85,6 +87,7 @@ Core Commands:
   exec              Execute a capability
   executions        List or inspect execution history
   mcp               Inspect agent-facing MCP endpoints and authorized tools
+  agents            Manage AI agent identities, credentials, and delegation grants
   version           Print CLI version`)
 }
 

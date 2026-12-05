@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"zel/internal/capability"
+	"zel/internal/policy"
 	"zel/internal/redact"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -145,6 +146,17 @@ func DiscoverTools(
 	workspaceID, appSlug string,
 	grantedScopes []string,
 ) ([]Tool, error) {
+	return DiscoverToolsForAgent(ctx, provider, workspaceID, appSlug, grantedScopes, nil)
+}
+
+// DiscoverToolsForAgent applies both scope permissions and an optional
+// application allowlist before projecting tools to an agent.
+func DiscoverToolsForAgent(
+	ctx context.Context,
+	provider ToolCatalogProvider,
+	workspaceID, appSlug string,
+	grantedScopes, allowedApplicationIDs []string,
+) ([]Tool, error) {
 	if provider == nil {
 		return nil, fmt.Errorf("tool catalog provider is not configured")
 	}
@@ -156,6 +168,9 @@ func DiscoverTools(
 	scopedToApp := strings.TrimSpace(appSlug) != ""
 	tools := make([]Tool, 0, len(items))
 	for _, item := range items {
+		if !policy.IsApplicationAllowed(allowedApplicationIDs, item.ApplicationID) {
+			continue
+		}
 		if !hasAllPermissions(grantedScopes, item.Capability.RequiredPermissions) {
 			continue
 		}

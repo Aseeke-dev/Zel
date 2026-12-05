@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -103,6 +104,26 @@ func newTestServer(t *testing.T, catalog *stubCatalog, executor *stubExecutor, r
 	return server
 }
 
+func newAgentTestServer(t *testing.T, catalog *stubCatalog, executor *stubExecutor, agent middleware.AgentContext) *httptest.Server {
+	t.Helper()
+	handler := mcpserver.NewHandlerWithCatalog(catalog, executor)
+	mux := http.NewServeMux()
+	protect := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx := controlplane.WithTenant(r.Context(), controlplane.TenantContext{
+				WorkspaceID: agent.WorkspaceID,
+				Workspace:   controlplane.Workspace{ID: agent.WorkspaceID},
+			})
+			ctx = middleware.WithAgent(ctx, agent)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+	handler.RegisterRoutes(mux, protect)
+	server := httptest.NewServer(middleware.RequestID(mux))
+	t.Cleanup(server.Close)
+	return server
+}
+
 type rpcResult struct {
 	JSONRPC string              `json:"jsonrpc"`
 	ID      json.RawMessage     `json:"id"`
@@ -155,6 +176,7 @@ func TestDiscoverToolsFiltersScopesAndOmitsInternalMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("discover tools: %v", err)
 	}
+
 	if len(tools) != 1 || tools[0].Name != "orders__read_order" {
 		t.Fatalf("unexpected authorized tools: %+v", tools)
 	}
@@ -173,6 +195,64 @@ func TestDiscoverToolsFiltersScopesAndOmitsInternalMetadata(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"api_key"`) {
 		t.Fatalf("expected the declared input schema to remain intact: %s", raw)
+	}
+}
+
+func TestAgentMCPFiltersApplicationsAndForwardsDelegation(t *testing.T) {
+	catalog := &stubCatalog{items: []mcpserver.PublishedCapability{
+		makeCapability("hotels", "read_hotel", "hotels:read"),
+		makeCapability("billing", "read_invoice", "billing:read"),
+	}}
+	executor := &stubExecutor{
+		resp: gateway.ExecuteResponse{
+			ExecutionID: "exec_agent",
+			Status:      gateway.StatusSucceeded,
+			Output:      map[string]any{"ok": true},
+		},
+	}
+	principalID := "dev_customer"
+	agent := middleware.AgentContext{
+		WorkspaceID:           "ws_test",
+		AgentID:               "agt_travel",
+		AllowedApplicationIDs: []string{"app_hotels"},
+		AgentScopes:           []string{"hotels:*"},
+		PrincipalID:           &principalID,
+		DelegatedScopes:       []string{"hotels:read"},
+		EffectiveScopes:       []string{"hotels:read"},
+	}
+	server := newAgentTestServer(t, catalog, executor, agent)
+
+	_, listed, _ := postRPC(t, server.Client(), server.URL+"/v1/mcp", "", nil, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+	})
+	var result struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(listed.Result, &result); err != nil {
+		t.Fatalf("decode tools/list: %v", err)
+	}
+	if len(result.Tools) != 1 || result.Tools[0].Name != "hotels__read_hotel" {
+		t.Fatalf("agent tool list escaped application or scope grants: %+v", result.Tools)
+	}
+
+	_, _, _ = postRPC(t, server.Client(), server.URL+"/v1/mcp", "", nil, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "hotels__read_hotel",
+			"arguments": map[string]any{},
+		},
+	})
+	if executor.lastReq.ActorType != "agent" || executor.lastReq.ActorID != agent.AgentID {
+		t.Fatalf("MCP call used wrong actor identity: %+v", executor.lastReq)
+	}
+	if executor.lastReq.PrincipalID == nil || *executor.lastReq.PrincipalID != principalID ||
+		!reflect.DeepEqual(executor.lastReq.GrantedScopes, agent.AgentScopes) ||
+		!reflect.DeepEqual(executor.lastReq.DelegatedScopes, agent.DelegatedScopes) {
+		t.Fatalf("MCP call did not forward delegated policy context: %+v", executor.lastReq)
 	}
 }
 

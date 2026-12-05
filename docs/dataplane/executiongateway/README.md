@@ -6,7 +6,7 @@ controls, obtains credentials from Vault only when a call is about to be
 dispatched, routes the invocation through a protocol adapter, and records
 execution and audit data.
 
-This documentation covers the implemented Week 5–9 gateway foundation. It
+This documentation covers the implemented Week 5–10 gateway foundation. It
 describes current behavior rather than treating every Month 2 exit criterion as
 complete; see [Known boundaries](#known-boundaries) before relying on
 unimplemented integration guarantees.
@@ -19,6 +19,8 @@ unimplemented integration guarantees.
   responses, errors, and `zel` commands.
 - [Agent-facing MCP endpoint](agent-mcp.md) — sessions, stateless access,
   authorization-filtered discovery, and tool calls.
+- [Agent identities and delegation](agent-identity.md) — agent credentials,
+  app allowlists, database-backed principal grants, and `zel agents`.
 - [Security, policy, and operations](security-and-operations.md) — access
   decisions, credential handling, network protections, limits, and database
   operations.
@@ -44,7 +46,9 @@ tenant request-rate middleware, and the complete mux is wrapped in request-ID
 middleware.
 
 The agent-facing MCP routes are mounted on that same protected mux and invoke
-the gateway engine for live tool calls.
+the gateway engine for live tool calls. Both developer API keys and agent
+credentials are accepted there; agent permissions are narrowed by app
+allowlists and, when delegated, persisted principal grants.
 
 ## Supported invocation modes
 
@@ -53,8 +57,8 @@ the gateway engine for live tool calls.
   publication, capability enablement, connection presence, and credential
   revocation state.
 - **Test (`test`)** is available through the capability test endpoint. It reads
-  mutable capability and connection rows so an authorized owner or maintainer
-  can exercise draft capabilities before publication. Test runs are labeled
+  mutable capability and connection rows for authorized developer requests.
+  Agent credentials are explicitly denied test mode. Test runs are labeled
   with mode `test` and are auditable.
 
 Both modes run JSON Schema input validation, policy evaluation, rate limiting,

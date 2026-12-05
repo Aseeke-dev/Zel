@@ -35,6 +35,9 @@ func NewService(repo any) *Service {
 	if p, ok := repo.(*pgxpool.Pool); ok {
 		s.pool = p
 	}
+	if pg, ok := repo.(*PostgresStore); ok {
+		s.pool = pg.pool
+	}
 	return s
 }
 
